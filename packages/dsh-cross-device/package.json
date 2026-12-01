@@ -4,6 +4,9 @@
   "description": "跨设备 DSH：在浏览器打开已配对设备的原版 Web，保留独立会话同步",
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",

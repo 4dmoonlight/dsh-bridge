@@ -7,15 +7,30 @@ on:
 
 jobs:
   server:
+    name: ${{ matrix.check }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { check: server, node: '24', python: '3.13' }
+          - { check: 'Production compatibility', node: '22', python: '3.9' }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - name: hub tests
         working-directory: apps/server
         run: npm test
+      - name: plugin tests
+        working-directory: packages/dsh-cross-device
+        run: npm test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Release tooling tests
+        run: python -B -m unittest discover -s scripts -p 'test_*.py'
 
   macos:
     runs-on: macos-latest
@@ -27,6 +42,10 @@ jobs:
       - name: swift test
         working-directory: apps/macos
         run: swift test
+      - name: Test iOS session handling
+        run: swift test --package-path apps/ios
+      - name: Build iOS app for the simulator
+        run: xcodebuild -quiet -project apps/ios/BridgeSync.xcodeproj -target BridgeSync -configuration Debug -sdk iphonesimulator CODE_SIGNING_ALLOWED=NO build
       - uses: actions/setup-node@v4
         with:
           node-version: 24
