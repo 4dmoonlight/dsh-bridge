@@ -75,12 +75,21 @@ Response:
 ```
 Rules:
 - an incoming session with an older `updatedAt` than the stored one is **skipped**, not rejected;
+- a skipped session still counts as present in a full inventory;
+- the Hub publishes a batch to readers only after validation and successful persistence;
 - `full: true` deletes the device's sessions that are absent from `sessions`;
 - `cursor` is the server revision after the write and is monotonic across the whole store.
 
 ### `GET /v1/sessions` (any token)
-Query: `limit` (1–200, default 50), `cursor` (return only revisions greater than this),
-`device`, `q` (case-insensitive match on title/workspace/id).
+Query parameters include `limit` (1–200, default 50), `cursor`, `device`, and
+`q` (case-insensitive match on title/workspace/id). Results are sorted by
+`updatedAt` descending, with session ID breaking ties.
+
+A numeric `cursor` returns sessions with a greater revision. To read the next
+page of either a full or incremental listing, pass the returned `nextCursor`
+string as the URL-encoded `cursor` and repeat the same filters. Stop when
+`nextCursor` is `null`. The page cursor retains the original revision filter
+and position in the sort order. Each request reads the current store.
 Summaries omit `messages` and include `messageCount` and a 160-char `preview`.
 
 ### `GET /v1/sessions/{id}` (any token)
