@@ -8,13 +8,13 @@ on:
 jobs:
   server:
     name: ${{ matrix.check }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { check: server, node: '24', python: '3.13' }
-          - { check: 'Production compatibility', node: '22', python: '3.9' }
+          - { check: server, runner: ubuntu-latest, node: '24', python: '3.13' }
+          - { check: 'Production compatibility', runner: ubuntu-24.04, node: '22', python: '3.9' }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
