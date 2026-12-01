@@ -100,6 +100,8 @@ export function apply(ctx) {
 
   let stopped = false
   let queued = []
+  // 永久失败的版本在本进程内跳过，文件更新或重新加载后可重试。
+  const rejectedFiles = new WeakSet()
   let draining = false
   let backoffTimer = null
   let backoff = 1000
@@ -108,11 +110,11 @@ export function apply(ctx) {
     return Boolean(config.enabled && config.hub_url && config.hub_token)
   }
 
-  /** 队列条目:{ fn, tries, key }。同 key 只保留最新一个,避免断网期间无限堆积。 */
-  function enqueue(key, fn) {
+  /** 同 key 只保留最新的文件版本,避免断网期间无限堆积。 */
+  function enqueue(key, fileVersion, fn) {
     if (stopped) return
     queued = queued.filter((e) => e.key !== key)
-    queued.push({ fn, tries: 0, key })
+    queued.push({ fn, tries: 0, key, fileVersion })
     if (queued.length > 200) queued.shift()
     void drain()
   }
@@ -139,10 +141,11 @@ export function apply(ctx) {
         } catch (err) {
           entry.tries += 1
           const status = err && err.status
-          const permanent = PERMANENT_STATUS.has(status) || entry.tries >= MAX_TRIES
+          const permanent = PERMANENT_STATUS.has(status)
           ctx.logger?.warn?.('cross-device: hub call failed ' + (status || '') + ' try ' + entry.tries + ': ' + (err && err.message))
           // 永久性错误或超过重试上限:丢弃这一条,避免队头永久阻塞后续同步
-          if (permanent) {
+          if (permanent || entry.tries >= MAX_TRIES) {
+            if (permanent) rejectedFiles.add(entry.fileVersion)
             queued = queued.filter((e) => e !== entry)
             backoff = 1000
             continue
@@ -198,16 +201,18 @@ export function apply(ctx) {
           continue
         }
         const known = state.files[file]
-        // 文件没变就跳过解压解析:全量解压在历史多时会阻塞事件循环
-        if (known && known.mtime === mtime && state.sessions[known.session_id]) {
-          const s = state.sessions[known.session_id]
+        const s = known && state.sessions[known.session_id]
+        // mtime 只能证明文件没变；观察到的最后一条消息也须已由 hub 确认。
+        // 旧缓存没有 lastSeq，升级后会重读一次，补发此前未确认的消息。
+        if (s && known.mtime === mtime && (known.lastSeq <= s.pushed ||
+            rejectedFiles.has(known) || queued.some(entry => entry.fileVersion === known))) {
           metas.push({ session_id: known.session_id, title: s.title, updated_at: s.updated_at })
           continue
         }
 
         const parsed = parseSessionFile(file)
         if (!parsed) continue
-        state.files[file] = { mtime, session_id: parsed.session_id }
+        state.files[file] = { mtime, session_id: parsed.session_id, lastSeq: parsed.messages.at(-1)?.seq ?? 0 }
         const prev = state.sessions[parsed.session_id] || { pushed: 0 }
         state.sessions[parsed.session_id] = {
           pushed: prev.pushed || 0,
@@ -218,7 +223,7 @@ export function apply(ctx) {
 
         const pending = parsed.messages.filter((m) => m.seq > (prev.pushed || 0))
         if (!pending.length) continue
-        pendingBySession.push({ sid: parsed.session_id, pending })
+        pendingBySession.push({ sid: parsed.session_id, pending, fileVersion: state.files[file] })
       }
 
       // 顺序很重要:会话必须先存在,消息才能推。否则服务端的 404 session_not_found
@@ -231,10 +236,11 @@ export function apply(ctx) {
           return // 元数据没成功就不要推消息,下一轮再来
         }
       }
+      if (stopped) return
 
-      for (const { sid, pending } of pendingBySession) {
+      for (const { sid, pending, fileVersion } of pendingBySession) {
         const lastSeq = pending[pending.length - 1].seq
-        enqueue('msg:' + sid, async () => {
+        enqueue('msg:' + sid, fileVersion, async () => {
           const result = await client.pushMessages(sid, {
             device_id: config.device_id,
             messages: pending.map((m) => ({
@@ -248,6 +254,7 @@ export function apply(ctx) {
           if (!result || !Array.isArray(result.inserted) || !Array.isArray(result.duplicates)) {
             throw new Error('invalid_push_response')
           }
+          if (stopped) return
           state.sessions[sid] = Object.assign({}, state.sessions[sid], { pushed: lastSeq })
           writeJson(STATE_FILE, state)
         })

@@ -18,6 +18,7 @@ enum HubError: LocalizedError {
 struct HubClient {
   let hubURL: URL
   var token: String?
+  var session: URLSession = .shared
 
   private func makeURL(_ path: String) throws -> URL {
     guard let url = URL(string: path, relativeTo: hubURL) else { throw HubError.invalidURL }
@@ -40,7 +41,7 @@ struct HubClient {
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = body
     }
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else { throw HubError.decoding }
     guard (200..<300).contains(http.statusCode) else {
       let code = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error.code ?? "unknown"
@@ -65,7 +66,10 @@ struct HubClient {
   }
 
   func messages(sessionId: String, sinceSeq: Int, limit: Int = 200) async throws -> MessagesResponse {
-    let escaped = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+    let segment = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+    guard let escaped = sessionId.addingPercentEncoding(withAllowedCharacters: segment) else {
+      throw HubError.invalidURL
+    }
     let data = try await send("/api/v1/sessions/\(escaped)/messages?since_seq=\(sinceSeq)&limit=\(limit)")
     guard let out = try? JSONDecoder().decode(MessagesResponse.self, from: data) else { throw HubError.decoding }
     return out

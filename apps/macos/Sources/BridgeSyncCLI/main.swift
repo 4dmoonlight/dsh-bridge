@@ -71,7 +71,7 @@ func printUsage() {
 
     COMMANDS
       register   --hub URL --token TOKEN [--name NAME]   pair this Mac with a hub
-      push       [--limit N] [--full] [--json]             push local DSH sessions
+      push       [--limit N] [--full] [--json]             push recent sessions, or all with --full
       serve      [--push-every 30] [--poll-wait 20]        host mode (hub live commands)
       list       [--limit N] [--query Q] [--json]          list sessions on the hub
       show       <session-id> [--json]                     print one synced session
@@ -82,6 +82,7 @@ func printUsage() {
     OPTIONS
       --config PATH        config file (default ~/.dsh-bridge/macos.json)
       --sessions-dir PATH  DSH sessions root (default ~/.dsh/sessions)
+      --limit N            push at most N sessions (default 50 for incremental; full requires all to fit)
       --hub URL          hub base URL (overrides config)
       --token TOKEN        instance token (overrides config)
       --json               machine-readable output
@@ -165,7 +166,12 @@ case "push":
     let config = loadConfigOrFail(options, store: store)
     let engine = try makeEngine(options, config: config, store: store, env: environment)
     do {
-        let limit = Int(options.value("limit", default: "50") ?? "50") ?? 50
+        var limit: Int?
+        if options.flag("limit") { fail("--limit requires a nonnegative integer") }
+        if let value = options.value("limit") {
+            guard let count = Int(value), count >= 0 else { fail("--limit requires a nonnegative integer") }
+            limit = count
+        }
         let report = try await engine.push(limit: limit, full: options.flag("full"))
         if options.flag("json") {
             print("{\"pushed\":\(report.pushed),\"skipped\":\(report.skipped),\"removed\":\(report.removed),\"scanned\":\(report.scanned)}")

@@ -1,9 +1,34 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { HttpError, nowIso, randomId, sha256 } from './util.js';
+import { HttpError, isIsoDate, nowIso, randomId, sha256 } from './util.js';
 import { normalizeSession, summaryOf } from './model.js';
 
 const EMPTY = () => ({ version: 1, createdAt: nowIso(), devices: {}, sessions: {}, revision: 0 });
+
+function sessionOrder(a, b) {
+  const byTime = Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  if (byTime || a.id === b.id) return byTime;
+  // Unicode strings can collate equally while remaining distinct session IDs.
+  return a.id.localeCompare(b.id) || (a.id < b.id ? -1 : 1);
+}
+
+function readListCursor(cursor) {
+  if (typeof cursor !== 'string' || !cursor.startsWith('page.')) {
+    const revision = Number.parseInt(cursor, 10);
+    return { since: Number.isFinite(revision) ? Math.max(0, Math.min(revision, Number.MAX_SAFE_INTEGER)) : 0 };
+  }
+  let fields;
+  try {
+    fields = JSON.parse(Buffer.from(cursor.slice(5), 'base64url').toString('utf8'));
+  } catch { /* Invalid page token. */ }
+  if (!Array.isArray(fields) || fields.length !== 3) throw new HttpError(400, 'invalid_cursor');
+  const [since, updatedAt, id] = fields;
+  if (!Number.isSafeInteger(since) || since < 0 || !isIsoDate(updatedAt) ||
+      typeof id !== 'string' || !id.length || id.length > 200) {
+    throw new HttpError(400, 'invalid_cursor');
+  }
+  return { since, after: { updatedAt, id } };
+}
 
 /**
  * Single-process, file-backed store.
@@ -33,7 +58,7 @@ export class Store {
     } catch (error) {
       if (error && /** @type {any} */ (error).code !== 'ENOENT') throw error;
       this.state = EMPTY();
-      await this.#flush();
+      await this.#flush(this.state);
     }
     return this;
   }
@@ -44,8 +69,12 @@ export class Store {
 
   #mutate(fn) {
     const run = this._queue.then(async () => {
-      const result = fn();
-      await this.#flush();
+      // Mutations replace or delete complete records. Copy the indexes, sharing
+      // unchanged records and their message arrays with the committed snapshot.
+      const next = { ...this.state, devices: { ...this.state.devices }, sessions: { ...this.state.sessions } };
+      const result = fn(next);
+      await this.#flush(next);
+      this.state = next;
       return result;
     });
     this._queue = run.then(
@@ -55,9 +84,9 @@ export class Store {
     return run;
   }
 
-  async #flush() {
+  async #flush(state) {
     const tmp = this.file + '.tmp';
-    await writeFile(tmp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
+    await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
     await rename(tmp, this.file);
   }
 
@@ -65,23 +94,23 @@ export class Store {
   registerDevice(input) {
     const name = String(input.name ?? '').trim();
     if (!name) throw new HttpError(422, 'device_name_required');
-    const existing = Object.values(this.state.devices).find((d) => d.name === name && !d.revokedAt);
-    const secret = randomId('dsec_', 24);
-    const deviceId = existing?.id ?? randomId('dev_', 9);
-    const token = `${deviceId}.${secret}`;
-    const record = {
-      id: deviceId,
-      name,
-      platform: input.platform ?? 'unknown',
-      hostname: input.hostname ?? null,
-      capabilities: input.capabilities ?? {},
-      createdAt: existing?.createdAt ?? nowIso(),
-      lastSeenAt: nowIso(),
-      tokenHash: sha256(token),
-      revokedAt: null,
-    };
-    return this.#mutate(() => {
-      this.state.devices[deviceId] = record;
+    return this.#mutate((state) => {
+      const existing = Object.values(state.devices).find((d) => d.name === name && !d.revokedAt);
+      const secret = randomId('dsec_', 24);
+      const deviceId = existing?.id ?? randomId('dev_', 9);
+      const token = `${deviceId}.${secret}`;
+      const record = {
+        id: deviceId,
+        name,
+        platform: input.platform ?? 'unknown',
+        hostname: input.hostname ?? null,
+        capabilities: input.capabilities ?? {},
+        createdAt: existing?.createdAt ?? nowIso(),
+        lastSeenAt: nowIso(),
+        tokenHash: sha256(token),
+        revokedAt: null,
+      };
+      state.devices[deviceId] = record;
       return { device: publicDevice(record), token, rotated: Boolean(existing) };
     });
   }
@@ -110,13 +139,13 @@ export class Store {
   syncSessions(payload) {
     const deletedIds = Array.isArray(payload.deleted) ? payload.deleted.filter((x) => typeof x === 'string') : [];
     const incoming = Array.isArray(payload.sessions) ? payload.sessions : [];
-    return this.#mutate(() => {
+    return this.#mutate((state) => {
       const accepted = [];
       const skipped = [];
       const removed = [];
       for (const raw of incoming) {
-        const candidate = normalizeSession(raw, payload.deviceId, this.state.revision + 1);
-        const existing = this.state.sessions[candidate.id];
+        const candidate = normalizeSession(raw, payload.deviceId, state.revision + 1);
+        const existing = state.sessions[candidate.id];
         if (existing && existing.deviceId === candidate.deviceId) {
           const existingTime = Date.parse(existing.updatedAt);
           const candidateTime = Date.parse(candidate.updatedAt);
@@ -125,28 +154,28 @@ export class Store {
             continue;
           }
         }
-        this.state.revision += 1;
-        candidate.revision = this.state.revision;
-        this.state.sessions[candidate.id] = candidate;
+        state.revision += 1;
+        candidate.revision = state.revision;
+        state.sessions[candidate.id] = candidate;
         accepted.push(candidate.id);
       }
       for (const id of deletedIds) {
-        const existing = this.state.sessions[id];
+        const existing = state.sessions[id];
         if (existing && existing.deviceId === payload.deviceId) {
-          delete this.state.sessions[id];
+          delete state.sessions[id];
           removed.push(id);
         }
       }
       if (payload.full === true) {
-        const keep = new Set(accepted);
-        for (const [id, session] of Object.entries(this.state.sessions)) {
+        const keep = new Set([...accepted, ...skipped]);
+        for (const [id, session] of Object.entries(state.sessions)) {
           if (session.deviceId === payload.deviceId && !keep.has(id)) {
-            delete this.state.sessions[id];
+            delete state.sessions[id];
             removed.push(id);
           }
         }
       }
-      return { accepted, skipped, removed, cursor: this.state.revision };
+      return { accepted, skipped, removed, cursor: state.revision };
     });
   }
 
@@ -162,13 +191,20 @@ export class Store {
           s.id.toLowerCase().includes(needle),
       );
     }
-    rows.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
-    const filtered = cursor ? rows.filter((s) => s.revision > Number(cursor)) : rows;
-    const page = filtered.slice(0, limit);
+    const { since, after } = readListCursor(cursor);
+    rows = rows.filter((s) => (!since || s.revision > since) && (!after || sessionOrder(s, after) > 0));
+    rows.sort(sessionOrder);
+    const page = rows.slice(0, limit);
+    let nextCursor = null;
+    if (rows.length > page.length) {
+      const last = page.at(-1);
+      const fields = [since, last.updatedAt, last.id];
+      nextCursor = 'page.' + Buffer.from(JSON.stringify(fields)).toString('base64url');
+    }
     return {
       sessions: page.map(summaryOf),
-      nextCursor: filtered.length > page.length ? String(page[page.length - 1].revision) : null,
-      total: filtered.length,
+      nextCursor,
+      total: rows.length,
     };
   }
 
@@ -177,11 +213,11 @@ export class Store {
   }
 
   deleteSession(id, { deviceId } = {}) {
-    return this.#mutate(() => {
-      const existing = this.state.sessions[id];
+    return this.#mutate((state) => {
+      const existing = state.sessions[id];
       if (!existing) return false;
       if (deviceId && existing.deviceId !== deviceId) return false;
-      delete this.state.sessions[id];
+      delete state.sessions[id];
       return true;
     });
   }

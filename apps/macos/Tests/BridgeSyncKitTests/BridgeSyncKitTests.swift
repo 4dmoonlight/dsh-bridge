@@ -103,4 +103,25 @@ final class BridgeSyncKitTests: XCTestCase {
         XCTAssertEqual(session.title, "first line")
         try? FileManager.default.removeItem(at: root)
     }
+
+    func testFullInventoryRefusesSkippedOrPartiallyWrittenSessions() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let dir = root.appendingPathComponent("workspace/session-1")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("session.v4.jsonl")
+        let header = #"{"type":"session","id":"session-1","cwd":"/workspace"}"#
+        let reader = DSHReader(root: root)
+        try header.write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try reader.readAll(limit: 1).map(\.id), ["session-1"])
+        XCTAssertThrowsError(try reader.readAll(limit: 0))
+
+        try (header + "\n{").write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try reader.readRecent().map(\.id), ["session-1"])
+        XCTAssertThrowsError(try reader.readAll())
+        try Data([0xff]).write(to: file)
+        XCTAssertTrue(try reader.readRecent().isEmpty)
+        XCTAssertThrowsError(try reader.readAll())
+    }
 }

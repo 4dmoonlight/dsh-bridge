@@ -77,7 +77,7 @@ read DSH traffic in this mode. See [browser-only access](docs/WEB-ACCESS.md#brow
 | Command | Purpose |
 | --- | --- |
 | `register --hub URL --token T` | register this Mac, store a device token |
-| `push [--limit N] [--full]` | read `~/.dsh/sessions` and upload |
+| `push [--limit N] [--full]` | Upload the 50 most recent sessions by default. A full push reads the entire inventory and aborts if an explicit limit is exceeded or a session cannot be read. |
 | `serve` | host mode: periodic push + answer live hub fetches |
 | `list [--query Q]` | list sessions on the hub |
 | `show <id>` | print one session |
@@ -107,10 +107,14 @@ See [installation](docs/INSTALL.md). For the Hub, [optional release-driven deplo
 
 ## Tests
 
+GitHub Actions tests the Hub, plugin, release tooling and Apple clients on each PR and push to `main`. The macOS job also builds the iOS simulator app and checks live session fetch and offline fallback against a local Hub.
+
 ```bash
 (cd apps/server && npm test)   # Hub auth, pairing, sync and forwarding
-node --test packages/dsh-cross-device/test/*.test.js  # device panel
+(cd packages/dsh-cross-device && npm test)  # session publishing, device panel and relay
+python3 -B -m unittest discover -s scripts -p 'test_*.py'  # release selection, validation and rollback
 (cd apps/macos && swift test)  # models, config, DSH v4 parsing
+swift test --package-path apps/ios  # iOS session reading (on macOS)
 bash scripts/e2e.sh           # native client live and stored paths
 node scripts/e2e-web.mjs           # requires the dsh CLI; two local profiles, simulated Google and relay
 node scripts/e2e-web.mjs --portal  # browser-only, native WebSocket and revocation

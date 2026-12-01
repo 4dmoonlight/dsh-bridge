@@ -58,7 +58,7 @@ Hub 还可选配独立网页入口：手机或没有 DSH 插件的电脑也能�
 | 命令 | 作用 |
 | --- | --- |
 | `dsh-bridge register --hub URL --token T` | 注册本机，保存设备令牌 |
-| `dsh-bridge push [--limit N] [--full]` | 读取 `~/.dsh/sessions` 并推送 |
+| `dsh-bridge push [--limit N] [--full]` | 默认推送最近 50 个会话；`--full` 读取全部会话，超过显式 `--limit` 或无法完整读取时中止上传 |
 | `dsh-bridge serve` | 宿主模式：定时推送 + 保持 long-poll 应答实时请求 |
 | `dsh-bridge list [--query Q]` | 列出中转上的会话 |
 | `dsh-bridge show <id>` | 打印一条会话的完整内容 |
@@ -87,10 +87,14 @@ BRIDGE_PORT=8787 BRIDGE_DATA_DIR=~/.dsh-bridge/hub-data \
 
 ## 测试
 
+每个 PR 和每次推送到 `main` 都会在 GitHub Actions 运行 Hub、插件、发布工具和 Apple 客户端测试。macOS 任务还会构建 iOS 模拟器应用，并通过本地 Hub 验证实时读取和离线回退。
+
 ```bash
 (cd apps/server && npm test)   # Hub 鉴权、配对、同步与转发
-node --test packages/dsh-cross-device/test/*.test.js  # 设备面板
+(cd packages/dsh-cross-device && npm test)  # 插件发布、设备面板和中转
+python3 -B -m unittest discover -s scripts -p 'test_*.py'  # 发布选择、校验和回滚
 (cd apps/macos && swift test)  # 模型、配置、DSH v4 解析
+swift test --package-path apps/ios  # 在 macOS 上测试 iOS 会话读取
 bash scripts/e2e.sh           # 原生客户端的 live 与 stored 路径
 node scripts/e2e-web.mjs           # 需 dsh CLI；本地双实例、模拟 Google 和中转
 node scripts/e2e-web.mjs --portal  # 独立网页、原生 WebSocket 和撤权

@@ -225,7 +225,7 @@ export async function createHubApp(options) {
     if (method === 'GET' && path === '/v1/sessions') {
       const auth = authorizeClient(req);
       const limit = clampInt(url.searchParams.get('limit'), 50, 1, 200);
-      const cursor = clampInt(url.searchParams.get('cursor'), 0, 0, Number.MAX_SAFE_INTEGER);
+      const cursor = url.searchParams.get('cursor') ?? 0;
       const deviceId = auth.kind === 'device' ? auth.deviceId : url.searchParams.get('device') ?? undefined;
       const page = store.listSessions({ deviceId, query: url.searchParams.get('q') ?? undefined, limit, cursor });
       return sendJson(res, 200, { protocol: PROTOCOL, ...page });

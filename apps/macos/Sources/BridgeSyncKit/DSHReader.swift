@@ -5,6 +5,7 @@ public enum DSHReaderError: Error, CustomStringConvertible {
     case zstdMissing
     case decompressFailed(String)
     case unreadable(String)
+    case incompleteInventory(limit: Int, found: Int)
 
     public var description: String {
         switch self {
@@ -16,6 +17,8 @@ public enum DSHReaderError: Error, CustomStringConvertible {
             return "zstd failed: " + message
         case .unreadable(let message):
             return "cannot read session: " + message
+        case let .incompleteInventory(limit, found):
+            return "full sync found \(found) sessions, exceeding --limit \(limit); omit --limit to send the complete inventory"
         }
     }
 }
@@ -47,29 +50,35 @@ public struct DSHReader {
         public var modified: Date
     }
 
-    public func sessionFiles() throws -> [SessionFile] {
+    public func sessionFiles(requireComplete: Bool = false) throws -> [SessionFile] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root.path) else {
             throw DSHReaderError.rootMissing(root.path)
         }
         var files: [SessionFile] = []
+        let filenames = ["session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl"]
         let workspaces = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         for workspace in workspaces where workspace.hasDirectoryPath {
-            let sessions = (try? fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            let sessions: [URL]
+            do {
+                sessions = try fm.contentsOfDirectory(at: workspace, includingPropertiesForKeys: nil)
+            } catch {
+                if requireComplete { throw error }
+                continue
+            }
             for sessionDir in sessions where sessionDir.hasDirectoryPath {
-                for name in ["session.v4.jsonl.zstd", "session.v4.jsonl", "session.jsonl"] {
-                    let candidate = sessionDir.appendingPathComponent(name)
-                    guard fm.fileExists(atPath: candidate.path) else { continue }
-                    let modified = (try? candidate.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                    files.append(
-                        SessionFile(
-                            url: candidate,
-                            sessionId: sessionDir.lastPathComponent,
-                            modified: modified
-                        )
-                    )
-                    break
+                let name: String?
+                if requireComplete {
+                    // fileExists also returns false for inaccessible files.
+                    let entries = try fm.contentsOfDirectory(atPath: sessionDir.path)
+                    name = filenames.first(where: entries.contains)
+                } else {
+                    name = filenames.first { fm.fileExists(atPath: sessionDir.appendingPathComponent($0).path) }
                 }
+                guard let name else { continue }
+                let candidate = sessionDir.appendingPathComponent(name)
+                let modified = (try? candidate.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                files.append(SessionFile(url: candidate, sessionId: sessionDir.lastPathComponent, modified: modified))
             }
         }
         return files.sorted { $0.modified > $1.modified }
@@ -77,12 +86,21 @@ public struct DSHReader {
 
     public func readRecent(limit: Int = 50) throws -> [HubSession] {
         var result: [HubSession] = []
-        for file in try sessionFiles().prefix(limit) {
+        for file in try sessionFiles().prefix(max(0, limit)) {
             if let session = try? read(file.url) {
                 result.append(session)
             }
         }
         return result
+    }
+
+    /// A full sync removes absent sessions at the Hub. Never provide a partial inventory.
+    public func readAll(limit: Int? = nil) throws -> [HubSession] {
+        let files = try sessionFiles(requireComplete: true)
+        if let limit, files.count > limit {
+            throw DSHReaderError.incompleteInventory(limit: limit, found: files.count)
+        }
+        return try files.map { try read($0.url, requireComplete: true) }
     }
 
     public func readSession(id: String) throws -> HubSession {
@@ -101,7 +119,7 @@ public struct DSHReader {
 
     // MARK: - Parsing
 
-    public func read(_ url: URL) throws -> HubSession {
+    public func read(_ url: URL, requireComplete: Bool = false) throws -> HubSession {
         let data = try load(url)
         guard let text = String(data: data, encoding: .utf8) else {
             throw DSHReaderError.unreadable("not UTF-8: " + url.lastPathComponent)
@@ -116,7 +134,12 @@ public struct DSHReader {
             guard let lineData = rawLine.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                   let type = object["type"] as? String
-            else { continue }
+            else {
+                if requireComplete && !rawLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw DSHReaderError.unreadable("invalid session event in " + url.path)
+                }
+                continue
+            }
 
             if let time = object["time"] as? Double { lastEventMillis = time }
             let payload = object["data"] as? [String: Any]

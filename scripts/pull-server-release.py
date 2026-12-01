@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Pull the latest stable public GitHub Hub release (Linux/systemd, stdlib only)."""
 
+from __future__ import annotations
+
 import argparse
 import base64
 import contextlib
@@ -31,6 +33,7 @@ import zlib
 
 UNIT = 'dsh-bridge.service'
 NODE = '/opt/node22/bin/node'
+NODE_FILE = Path('/usr/local/lib/dsh-bridge-release/node.path')
 SYSTEMCTL = '/usr/bin/systemctl'
 SELECTOR = Path('/etc/systemd/system') / (UNIT + '.d') / 'zzzz-release.conf'
 RELEASES = Path('/opt/dsh-bridge-rollouts/releases')
@@ -109,6 +112,20 @@ def optional_file(path, **kwargs):
         return read_file(path, **kwargs)
     except FileNotFoundError:
         return None
+
+
+def installed_node(path=NODE_FILE, *, owner=0):
+    data = optional_file(path, limit=4096, owner=owner)
+    if data is None:
+        return NODE  # Previously installed pullers always used this path.
+    # The installer records an operator-controlled absolute executable path,
+    # never an argument list. Disallow systemd expansions and path traversal.
+    if not re.fullmatch(rb'/(?:[A-Za-z0-9._+-]+/)*node\n', data):
+        raise PullError('invalid installed Hub Node path')
+    node = data[:-1].decode('ascii')
+    if os.path.normpath(node) != node:
+        raise PullError('invalid installed Hub Node path')
+    return node
 
 
 def trusted_dir(path, owner, *, immutable=False):
@@ -446,17 +463,25 @@ def verify_service_user():
         raise PullError('refusing to restart Hub unless systemd User is hub')
 
 
-def verify_selected(entry):
+def verify_selected(entry, node):
     effective = command('show', '--property=ExecStart', '--value', UNIT)
-    argv = f'path={NODE} ; argv[]={NODE} {entry} ;'
+    argv = f'path={node} ; argv[]={node} {entry} ;'
     if effective.count('{') != 1 or argv not in effective:
         raise PullError('effective systemd ExecStart is not the selected release')
 
 
-def check_health(cfg, entry=None):
-    def hub(data):
-        return data.get('ok') is True and data.get('protocol') == 'bridge/1'
+def healthy_hub(data):
+    return data.get('ok') is True and data.get('protocol') == 'bridge/1'
 
+
+def check_local_health(cfg, entry, node):
+    command('is-active', '--quiet', UNIT)
+    if entry is not None:
+        verify_selected(entry, node)
+    http_probe('127.0.0.1', cfg.loopback_port, '/healthz', tls=False, shape=healthy_hub)
+
+
+def check_health(cfg, entry, node):
     def denied(data):
         error = data.get('error')
         return isinstance(error, dict) and error.get('code') == 'not_found'
@@ -467,11 +492,8 @@ def check_health(cfg, entry=None):
         if attempt and time.monotonic() >= retry_until:
             break
         try:
-            command('is-active', '--quiet', UNIT)
-            if entry is not None:
-                verify_selected(entry)
-            http_probe('127.0.0.1', cfg.loopback_port, '/healthz', tls=False, shape=hub)
-            http_probe(cfg.public_host, cfg.public_port, '/healthz', tls=True, shape=hub)
+            check_local_health(cfg, entry, node)
+            http_probe(cfg.public_host, cfg.public_port, '/healthz', tls=True, shape=healthy_hub)
             if cfg.portal_domain is not None:
                 http_probe(cfg.public_host, cfg.public_port, '/remote', tls=True)
                 http_probe(cfg.public_host, cfg.public_port, '/remote/api/devices', tls=True, expected=401)
@@ -519,7 +541,8 @@ def discard(path):
 
 
 class Updater:
-    def __init__(self, config, *, releases=RELEASES, state=STATE, selector=SELECTOR, owner=0):
+    def __init__(self, config, *, releases=RELEASES, state=STATE, selector=SELECTOR, owner=0, node=NODE):
+        self.node = node
         self.cfg = config
         self.releases = releases
         self.state = state
@@ -544,7 +567,7 @@ class Updater:
         return self.releases / tag / ENTRY
 
     def selector_bytes(self, tag):
-        return f'[Service]\nExecStart=\nExecStart={NODE} {self.entry(tag)}\n'.encode('ascii')
+        return f'[Service]\nExecStart=\nExecStart={self.node} {self.entry(tag)}\n'.encode('ascii')
 
     def selector_tag(self, data):
         if data is None:
@@ -554,7 +577,7 @@ class Updater:
         except UnicodeError as exc:
             raise PullError('unrecognized release selector; refusing to overwrite') from exc
         lines = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith(('#', ';'))]
-        prefix = f'ExecStart={NODE} {self.releases}/'
+        prefix = f'ExecStart={self.node} {self.releases}/'
         if (len(lines) == 3 and lines[:2] == ['[Service]', 'ExecStart='] and
                 lines[2].startswith(prefix) and lines[2].endswith('/' + ENTRY)):
             tag = lines[2][len(prefix):-len(ENTRY)-1]
@@ -622,7 +645,13 @@ class Updater:
     def selector_snapshot(self):
         return optional_file(self.selector, owner=self.owner)
 
-    def finish_rollback(self, tag, previous):
+    def record_transaction(self, tag, previous, *, restarted=False):
+        record = {'tag': tag, 'previous': None if previous is None else base64.b64encode(previous).decode('ascii')}
+        if restarted:
+            record['phase'] = 'rollback-restarted'
+        atomic_write(self.pending, json.dumps(record).encode('ascii'), 0o600)
+
+    def finish_rollback(self, tag, previous, *, restarted=False):
         # Keep the journal until rollback health is verified, including the
         # case where restart and verification happen in the next invocation.
         current = self.selector_snapshot()
@@ -634,12 +663,24 @@ class Updater:
                 discard(self.selector)
             else:
                 atomic_write(self.selector, previous, 0o644)
-        command('daemon-reload')
-        verify_service_user()
-        command('reset-failed', UNIT)
-        command('restart', UNIT)
+            restarted = False
         previous_tag = self.selector_tag(previous)
-        check_health(self.cfg, self.entry(previous_tag) if previous_tag is not None else None)
+        entry = self.entry(previous_tag) if previous_tag is not None else None
+        if restarted:
+            # A failed public probe can persist after a successful local rollback.
+            # Retry that probe without interrupting healthy sessions on each tick.
+            verify_service_user()
+            try:
+                check_local_health(self.cfg, entry, self.node)
+            except PullError:
+                restarted = False
+        if not restarted:
+            command('daemon-reload')
+            verify_service_user()
+            command('reset-failed', UNIT)
+            command('restart', UNIT)
+            self.record_transaction(tag, previous, restarted=True)
+        check_health(self.cfg, entry, self.node)
         discard(self.pending)
         print(f'{tag}: previous selector and service health restored', file=sys.stderr)
 
@@ -647,7 +688,8 @@ class Updater:
         record = parse_json(journal, 'pending release')
         tag = record.get('tag')
         version(tag)
-        if set(record) != {'tag', 'previous'}:
+        restarted = record.get('phase') == 'rollback-restarted'
+        if set(record) != ({'tag', 'previous', 'phase'} if restarted else {'tag', 'previous'}):
             raise PullError('invalid pending release journal; manual recovery required')
         previous = record['previous']
         if previous is not None:
@@ -656,21 +698,20 @@ class Updater:
             except (TypeError, ValueError) as exc:
                 raise PullError('invalid pending release selector') from exc
             self.selector_tag(previous)
-        self.finish_rollback(tag, previous)
+        self.finish_rollback(tag, previous, restarted=restarted)
 
     def activate(self, tag, previous):
         verify_service_user()
         if self.selector_snapshot() != previous:
             raise PullError('release selector changed before activation')
-        record = {'tag': tag, 'previous': None if previous is None else base64.b64encode(previous).decode('ascii')}
-        atomic_write(self.pending, json.dumps(record).encode('ascii'), 0o600)
+        self.record_transaction(tag, previous)
         try:
             atomic_write(self.selector, self.selector_bytes(tag), 0o644)
             command('daemon-reload')
             verify_service_user()
-            verify_selected(self.entry(tag))
+            verify_selected(self.entry(tag), self.node)
             command('restart', UNIT)
-            check_health(self.cfg, self.entry(tag))
+            check_health(self.cfg, self.entry(tag), self.node)
         except (PullError, OSError, KeyboardInterrupt) as exc:
             try:
                 self.finish_rollback(tag, previous)
@@ -726,7 +767,7 @@ def main(argv=None):
             raise PullError('root is required to activate a release')
         path = args.config or CONFIG
         cfg = load_config(path, args.config is not None, None if args.check else 0)
-        updater = Updater(cfg)
+        updater = Updater(cfg, node=installed_node())
         if args.check:
             updater.run(check=True)
         else:
