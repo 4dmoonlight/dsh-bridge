@@ -148,7 +148,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          latest=$(gh api --paginate --jq '.[] | @json' -H 'Cache-Control: no-cache' "repos/$GH_REPO/releases?per_page=100" |
-            python3 scripts/select-server-release.py)
-          [[ $latest =~ ^hub-v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
-          gh release edit "$latest" --latest
+          # GitHub's release listing may lag the completed publication.
+          for delay in 0 5 10; do
+            sleep "$delay"
+            if latest=$(gh api --paginate --jq '.[] | @json' -H 'Cache-Control: no-cache' "repos/$GH_REPO/releases?per_page=100" |
+              python3 scripts/select-server-release.py "$GITHUB_REF_NAME"); then
+              [[ $latest =~ ^hub-v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+              gh release edit "$latest" --latest
+              exit 0
+            fi
+          done
+          echo "Could not verify a complete release at or above $GITHUB_REF_NAME." >&2
+          exit 1
