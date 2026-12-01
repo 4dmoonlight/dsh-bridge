@@ -19,6 +19,23 @@ releases="$root/releases"
 unit=dsh-bridge.service
 systemctl is-active --quiet "$unit" || { echo 'The existing Hub must already be running.' >&2; exit 1; }
 [[ $(systemctl show "$unit" -p User --value) == hub ]] || { echo 'The Hub unit must run as the unprivileged hub user.' >&2; exit 1; }
+# Use the Node binary that already runs the Hub. deploy-server.sh may have
+# selected a distro-provided Node instead of installing /opt/node22.
+exec_start=$(systemctl show "$unit" -p ExecStart --value)
+node_pattern='^\{ path=(/([A-Za-z0-9._+-]+/)*node) ; argv\[\]='
+[[ $exec_start =~ $node_pattern ]] || { echo 'Cannot identify the running Hub Node executable.' >&2; exit 1; }
+node_path=${BASH_REMATCH[1]}
+[[ $node_path != */../* && $node_path != */./* && -f $node_path && -x $node_path ]] || { echo 'Invalid Hub Node executable.' >&2; exit 1; }
+# The selector retains the original systemd path, including a distro-managed
+# symlink. Both its location and the resolved executable must be trusted.
+for node_location in "$node_path" "$(realpath -e -- "$node_path")"; do
+  while :; do
+    bits=$(stat -Lc %a -- "$node_location")
+    [[ $(stat -Lc %u -- "$node_location") == 0 ]] && (( (8#$bits & 8#022) == 0 )) || { echo "Untrusted Hub runtime: $node_location" >&2; exit 1; }
+    [[ $node_location != / ]] || break
+    node_location=$(dirname -- "$node_location")
+  done
+done
 /usr/bin/python3 -m json.tool "$config" >/dev/null
 
 # Refuse to overwrite a different installation or touch the existing Hub unit,
@@ -48,6 +65,7 @@ install_file() {
   fi
 }
 install_file "$config" /etc/dsh-bridge/release.json 0600
+install_file <(printf '%s\n' "$node_path") "$lib/node.path" 0644
 install_file "$source_dir/pull-server-release.py" "$lib/pull-server-release.py" 0644
 install_file "$source_dir/dsh-bridge-release.service" "$sys/dsh-bridge-release.service" 0644
 install_file "$source_dir/dsh-bridge-release.timer" "$sys/dsh-bridge-release.timer" 0644

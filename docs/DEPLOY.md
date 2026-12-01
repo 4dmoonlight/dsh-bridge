@@ -128,6 +128,8 @@ A push to `main` runs CI only. On a reviewed `main` commit, publish a new
 version by pushing a stable `hub-vMAJOR.MINOR.PATCH` tag. The GitHub release
 workflow runs tests before publishing a server-only archive and its SHA-256
 checksum in a GitHub Release. Use a new, increasing version for each rollout.
+When builds finish out of order, the promotion job selects the highest published
+stable Hub version with its release assets before updating GitHub's Latest pointer.
 Limit creation, updates and deletion of `hub-v*` tags to trusted maintainers,
 and protect `main` in the GitHub repository settings. Never move a released tag.
 
@@ -174,6 +176,12 @@ The privileged puller itself is not part of these releases and does not
 self-update. Upgrade it separately as an operator. A known-good newer release
 is the normal recovery path. To stop picking up
 new releases, run `sudo systemctl disable --now dsh-bridge-release.timer`.
+
+New puller installations record the Node executable used by the running Hub.
+Existing installations without this record continue to use `/opt/node22/bin/node`.
+During rollback, the puller records when the previous process has restarted.
+If public health checks are still failing, later timer runs recheck the locally
+healthy Hub and retry the public probes without restarting it again.
 
 This is not a database rollback. Promote only backward-compatible database
 migrations, or plan a separate tested backup and restore before publishing.

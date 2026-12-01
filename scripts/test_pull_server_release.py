@@ -299,6 +299,55 @@ class RolloutTest(unittest.TestCase):
         self.assertFalse(self.updater.pending.exists())
         self.fetch.assert_not_called()
 
+    def test_recovery_rechecks_public_outage_without_restarting_restored_hub(self):
+        previous = self.updater.selector_bytes(PRIOR)
+        self.selector.write_bytes(previous)
+
+        def external_outage(host, *args, **kwargs):
+            if host == self.config.public_host:
+                raise pull.PullError('external TLS outage')
+
+        self.http_probe.side_effect = external_outage
+        with self.assertRaisesRegex(pull.PullError, 'rollback not verified'):
+            self.run_locked()
+        for recovers in (False, True):
+            self.command.reset_mock()
+            self.fetch.reset_mock()
+            if recovers:
+                self.http_probe.side_effect = None
+            with self.assertRaisesRegex(pull.PullError, 'recovered' if recovers else 'external TLS outage'):
+                self.run_locked()
+            self.assertNotIn('restart', [call.args[0] for call in self.command.call_args_list])
+            self.assertEqual(self.selector.read_bytes(), previous)
+            self.assertEqual(self.updater.pending.exists(), not recovers)
+            self.fetch.assert_not_called()
+
+    def test_recovery_restarts_restored_hub_if_local_service_is_down(self):
+        previous = self.updater.selector_bytes(PRIOR)
+        self.selector.write_bytes(previous)
+        self.updater.record_transaction(TAG, previous, restarted=True)
+        # Recovery first checks the saved process, then verifies the restarted Hub.
+        self.http_probe.side_effect = [pull.PullError('local connection refused')] + [None] * 6
+        with self.assertRaisesRegex(pull.PullError, 'recovered an incomplete activation'):
+            self.run_locked()
+        self.assertEqual([c.args[0] for c in self.command.call_args_list].count('restart'), 1)
+        self.assertFalse(self.updater.pending.exists())
+
+    def test_distro_node_binary_is_used_in_selector_and_service_check(self):
+        node = '/usr/bin/node'
+        path = self.work / 'node.path'
+        path.write_text(node + '\n')
+        self.updater.node = pull.installed_node(path, owner=os.geteuid())
+
+        def distro_command(*args):
+            return self.mock_command(*args).replace(pull.NODE, node)
+
+        self.command.side_effect = distro_command
+        self.run_locked()
+        self.assertIn(f'ExecStart={node} {self.updater.entry(TAG)}', self.selector.read_text())
+        with self.assertRaisesRegex(pull.PullError, 'unrecognized release selector'):
+            self.updater.selector_tag(self.selector.read_bytes().replace(node.encode(), b'/tmp/node'))
+
     def test_interrupted_selector_is_not_recovered_by_check(self):
         previous = self.updater.selector_bytes(PRIOR)
         self.selector.write_bytes(self.updater.selector_bytes(TAG))
@@ -324,6 +373,15 @@ class RolloutTest(unittest.TestCase):
 
 
 class ConfigurationTest(unittest.TestCase):
+    def test_installed_node_requires_a_single_literal_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'node.path'
+            self.assertEqual(pull.installed_node(path), pull.NODE)
+            for value in ('/usr/bin/../bin/node', '/usr/$runtime/node', '/usr/bin/node --option', '/usr/bin/node\nx'):
+                path.write_text(value + '\n')
+                with self.subTest(value=value), self.assertRaisesRegex(pull.PullError, 'invalid installed Hub Node path'):
+                    pull.installed_node(path, owner=os.geteuid())
+
     def test_explicit_values_override_env_and_secrets_are_not_sourced(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
