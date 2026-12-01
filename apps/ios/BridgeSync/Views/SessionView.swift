@@ -3,34 +3,39 @@ import SwiftUI
 /// 会话消息:进入时拉全量,之后每 3 秒增量拉取。
 struct SessionView: View {
   @EnvironmentObject private var store: Store
+  @StateObject private var transcript = SessionTranscript()
   let session: SessionSummary
 
   var body: some View {
     ScrollViewReader { proxy in
       ScrollView {
         LazyVStack(alignment: .leading, spacing: 10) {
-          if let err = store.messagesError {
+          if let err = transcript.error {
             Text(err).font(.footnote).foregroundStyle(.red)
           }
-          if store.messages.isEmpty && store.messagesError == nil {
+          if transcript.messages.isEmpty && transcript.error == nil {
             ProgressView().padding()
           }
-          ForEach(store.messages) { message in
+          ForEach(transcript.messages) { message in
             MessageRow(message: message).id(message.id)
           }
         }
         .padding(12)
       }
-      .onChange(of: store.messages.count) { _, _ in
-        if let last = store.messages.last {
+      .onChange(of: transcript.messages.count) { _, _ in
+        if let last = transcript.messages.last {
           withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
         }
       }
     }
     .navigationTitle(session.title.isEmpty ? "会话" : session.title)
     .navigationBarTitleDisplayMode(.inline)
-    .task { store.open(session) }
-    .onDisappear { store.closeSession() }
+    .task(id: session.session_id) {
+      guard let client = store.client else { return }
+      await transcript.follow { sinceSeq in
+        try await client.messages(sessionId: session.session_id, sinceSeq: sinceSeq)
+      }
+    }
   }
 }
 

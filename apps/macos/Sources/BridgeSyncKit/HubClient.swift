@@ -24,14 +24,18 @@ public final class HubClient: @unchecked Sendable {
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
 
-    public init(baseURL: URL, token: String, timeout: TimeInterval = 30) {
-        self.baseURL = baseURL
-        self.token = token
+    public convenience init(baseURL: URL, token: String, timeout: TimeInterval = 30) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout + 10
         configuration.waitsForConnectivity = false
-        self.session = URLSession(configuration: configuration)
+        self.init(baseURL: baseURL, token: token, session: URLSession(configuration: configuration))
+    }
+
+    init(baseURL: URL, token: String, session: URLSession) {
+        self.baseURL = baseURL
+        self.token = token
+        self.session = session
     }
 
     public func health() async throws -> [String: Any] {
@@ -157,7 +161,7 @@ public final class HubClient: @unchecked Sendable {
 
     private func makeRequest(method: String, path: String, query: [URLQueryItem] = []) -> URLRequest {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
-        components.path = path
+        components.percentEncodedPath = path
         if !query.isEmpty { components.queryItems = query }
         var request = URLRequest(url: components.url!)
         request.httpMethod = method
@@ -179,7 +183,11 @@ public final class HubClient: @unchecked Sendable {
         }
     }
 
-    private func escaped(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+    private func escaped(_ value: String) throws -> String {
+        let segment = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+        guard let encoded = value.addingPercentEncoding(withAllowedCharacters: segment) else {
+            throw HubError(status: 0, code: "invalid_path_segment", message: "cannot encode path segment")
+        }
+        return encoded
     }
 }

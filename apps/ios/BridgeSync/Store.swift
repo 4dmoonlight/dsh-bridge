@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// 全局状态:配对信息、设备与会话列表、当前打开的会话消息。
+/// 全局状态:配对信息与设备侧边栏。
 @MainActor
 final class Store: ObservableObject {
   @Published private(set) var hubURL: URL?
@@ -9,23 +9,16 @@ final class Store: ObservableObject {
   @Published var devices: [DeviceGroup] = []
   @Published var sidebarError: String?
   @Published var isLoadingDevices = false
-  @Published var selectedSession: SessionSummary?
-  @Published var messages: [Message] = []
-  @Published var messagesError: String?
   @Published var isPairing = false
   @Published var pairingError: String?
   /// 由 DEBUG 启动参数或外部动作请求打开某个会话,由视图层消费后清空。
   @Published var pendingOpen: SessionSummary?
 
   private var sidebarTask: Task<Void, Never>?
-  private var messagesTask: Task<Void, Never>?
-
-  private var lastSeq = 0
-  private var seenIds = Set<String>()
 
   var isPaired: Bool { hubURL != nil && (token?.isEmpty == false) }
 
-  private var client: HubClient? {
+  var client: HubClient? {
     guard let hubURL, let token else { return nil }
     return HubClient(hubURL: hubURL, token: token)
   }
@@ -122,12 +115,10 @@ final class Store: ObservableObject {
   func unpair() {
     Keychain.remove("hub_url")
     Keychain.remove("hub_token")
-    sidebarTask?.cancel(); messagesTask?.cancel()
+    sidebarTask?.cancel()
     hubURL = nil
     token = nil
     devices = []
-    selectedSession = nil
-    messages = []
   }
 
   // MARK: - 数据
@@ -144,54 +135,4 @@ final class Store: ObservableObject {
     }
   }
 
-  func open(_ session: SessionSummary) {
-    selectedSession = session
-    messages = []
-    messagesError = nil
-    lastSeq = 0
-    seenIds = []
-    Task { await loadInitialMessages() }
-    messagesTask?.cancel()
-    messagesTask = Task { [weak self] in
-      while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
-        if Task.isCancelled { return }
-        await self?.pollNewMessages()
-      }
-    }
-  }
-
-  func closeSession() {
-    messagesTask?.cancel()
-    selectedSession = nil
-    messages = []
-  }
-
-  private func loadInitialMessages() async {
-    guard let client, let session = selectedSession else { return }
-    do {
-      let page = try await client.messages(sessionId: session.session_id, sinceSeq: 0)
-      messages = page.messages
-      seenIds = Set(page.messages.map(\.msg_id))
-      lastSeq = page.messages.last?.seq ?? 0
-      messagesError = nil
-    } catch {
-      messagesError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-    }
-  }
-
-  private func pollNewMessages() async {
-    guard let client, let session = selectedSession else { return }
-    do {
-      let page = try await client.messages(sessionId: session.session_id, sinceSeq: lastSeq)
-      let fresh = page.messages.filter { !seenIds.contains($0.msg_id) }
-      guard !fresh.isEmpty else { return }
-      for message in fresh { seenIds.insert(message.msg_id) }
-      messages.append(contentsOf: fresh)
-      lastSeq = fresh.last?.seq ?? lastSeq
-      messagesError = nil
-    } catch {
-      messagesError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-    }
-  }
 }

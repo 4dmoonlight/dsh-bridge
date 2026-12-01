@@ -85,5 +85,25 @@ curl -s -X POST "http://127.0.0.1:$PORT/v1/hub/sessions/$SID/fetch" \
   -d "{\"deviceId\":\"$DEVICE\",\"fallback\":\"stored\"}" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["source"]=="stored"; print("stored fallback ok:", d["session"]["id"])'
 
+echo "== full sync retains sessions beyond the recent-scan limit"
+INVENTORY="$TMP/inventory"
+FULL_CONFIG="$TMP/full-sync.json"
+python3 - "$INVENTORY" <<'PY'
+import json, pathlib, sys
+for i in range(51):
+    sid = f'full-session-{i}'
+    directory = pathlib.Path(sys.argv[1]) / 'workspace' / sid
+    directory.mkdir(parents=True)
+    (directory / 'session.v4.jsonl').write_text(json.dumps({'type': 'session', 'id': sid, 'createdAt': 1767225600000}))
+PY
+"$BIN" register --hub "http://127.0.0.1:$PORT" --token "$TOKEN" --name e2e-full --config "$FULL_CONFIG"
+"$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --limit 51
+"$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --full --json \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["scanned"] == 51 and r["removed"] == 0, r'
+if "$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --full --limit 2; then
+  echo "full sync accepted a truncated inventory" >&2
+  exit 1
+fi
+
 echo
 echo "E2E OK"

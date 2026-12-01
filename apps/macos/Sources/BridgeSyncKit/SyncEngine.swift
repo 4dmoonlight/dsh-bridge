@@ -19,9 +19,11 @@ public final class SyncEngine: @unchecked Sendable {
         self.client = client
     }
 
-    /// Read up to limit recent sessions and push them.
-    public func push(limit: Int = 50, full: Bool = false, maxMessages: Int = 200) async throws -> SyncReport {
-        let sessions = try reader.readRecent(limit: limit).map { $0.trimmed(maxMessages: maxMessages) }
+    /// Incremental pushes default to the 50 most recent sessions. A full push
+    /// must read the entire inventory before it can authorize deletions on the Hub.
+    public func push(limit: Int? = nil, full: Bool = false, maxMessages: Int = 200) async throws -> SyncReport {
+        let inventory = try full ? reader.readAll(limit: limit) : reader.readRecent(limit: limit ?? 50)
+        let sessions = inventory.map { $0.trimmed(maxMessages: maxMessages) }
         guard !sessions.isEmpty else {
             return SyncReport(pushed: 0, skipped: 0, removed: 0, scanned: 0)
         }
