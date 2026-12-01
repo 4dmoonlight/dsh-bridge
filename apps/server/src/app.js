@@ -304,6 +304,7 @@ export async function createHubApp(options) {
       requireInstance(req);
       const sessionId = decodeURIComponent(hubMatch[1]);
       const body = (await readJson(req, bodyLimit).catch(() => null)) ?? {};
+      if (res.destroyed) return;
       const deviceId = typeof body.deviceId === 'string' ? body.deviceId : '';
       if (!deviceId) throw new HttpError(400, 'device_id_required');
       const stored = store.getSession(sessionId);
@@ -313,10 +314,14 @@ export async function createHubApp(options) {
         throw new HttpError(409, 'host_offline', `device ${deviceId} is not connected`);
       }
       const timeoutMs = clampInt(body.timeoutMs, 8000, 500, 30000);
+      const viewer = new AbortController();
+      const onClose = () => viewer.abort();
+      res.once('close', onClose);
       let payload;
       try {
-        payload = await hub.dispatch(deviceId, 'session.fetch', { sessionId }, timeoutMs);
+        payload = await hub.dispatch(deviceId, 'session.fetch', { sessionId }, timeoutMs, viewer.signal);
       } catch (error) {
+        if (viewer.signal.aborted || res.destroyed) return;
         // Behind a proxy (a Cloudflare tunnel, say) the hub never sees the host's
         // socket close, so a dead host keeps its parked poll until the wait elapses.
         // For a caller that asked for the stored copy, a host that does not answer is
@@ -325,7 +330,10 @@ export async function createHubApp(options) {
           return sendJson(res, 200, { source: 'stored', session: stored });
         }
         throw error;
+      } finally {
+        res.off('close', onClose);
       }
+      if (res.destroyed) return;
       const ok = /** @type {any} */ (payload).ok;
       if (!ok) {
         const error = /** @type {any} */ (payload).error;

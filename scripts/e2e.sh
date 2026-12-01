@@ -38,6 +38,7 @@ BIN="$(cd "$ROOT/apps/macos" && swift build --disable-sandbox --scratch-path .bu
 CONFIG="$TMP/macos.json"
 echo "== register"
 "$BIN" register --hub "http://127.0.0.1:$PORT" --token "$TOKEN" --name "e2e-mac" --config "$CONFIG"
+"$BIN" doctor --config "$CONFIG"
 
 echo "== push local DSH sessions"
 "$BIN" push --limit 2 --config "$CONFIG"

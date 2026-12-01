@@ -6,6 +6,7 @@ import net from 'node:net';
 import { Duplex, PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createPortalProxy } from '../src/web-portal-proxy.js';
+import { createWebPortal } from '../src/web-portal.js';
 import { createRelayTarget } from '../../../packages/dsh-cross-device/lib/relay-target.js';
 import { createRelayCertificate, relayServerTls } from '../../../packages/dsh-cross-device/lib/relay-transport.js';
 
@@ -91,7 +92,7 @@ async function fixture(t, options = {}) {
     socket.write(Buffer.concat([Buffer.from(headers), TARGET_FRAME]));
     if (head.length) socket.write(head);
   });
-  const proxy = createPortalProxy({ authority: AUTHORITY, externalOrigin, grant: GRANT,
+  const targetOptions = { authority: AUTHORITY, externalOrigin, grant: GRANT,
     fingerprint: options.fingerprint ?? certificate.fingerprint,
     connectStream: options.connectStream ?? (async signal => {
       const [client, server] = rawPair();
@@ -111,7 +112,8 @@ async function fixture(t, options = {}) {
       }, () => {});
       return client;
     }),
-  });
+  };
+  const proxy = createPortalProxy(targetOptions);
   t.after(() => {
     proxy.close();
     for (const { client, server } of wires) { client.destroy(); server.destroy(); }
@@ -148,7 +150,7 @@ async function fixture(t, options = {}) {
       return Buffer.concat(pieces);
     } };
   }
-  return { proxy, seen, wires, ws, pending, peak: () => peak, request, raw };
+  return { proxy, seen, wires, ws, pending, peak: () => peak, request, raw, targetOptions };
 }
 
 function wsHeaders(overrides) {
@@ -427,4 +429,62 @@ test('bounds pending streams and tears down work on close, including a late conn
   resolveStream(a);
   await destroyed;
   b.destroy();
+});
+
+test('closing portal entry cancels its target activation, while completed entry keeps its lease', { timeout: 5_000 }, async t => {
+  const pending = Promise.withResolvers();
+  let hold = true;
+  const f = await fixture(t, { onRequest(req, res) {
+    if (req.url === ENTRY && hold) { hold = false; pending.resolve(res); return; }
+    if (req.url === ENTRY) res.writeHead(204, { 'set-cookie': COOKIE }).end();
+    else res.end('active view');
+  } });
+  const leasesClosed = [];
+  let nextLease = 0;
+  const control = 'https://hub.example.test';
+  const portal = createWebPortal({ options: { origin: control, dataDomain: 'views.example.test' }, relay: {
+    openPortalLease: () => ({ lease_id: String(++nextLease), expires_at: Date.now() + 60_000,
+      fingerprint: f.targetOptions.fingerprint }),
+    connectPortalStream: (_owner, _lease, { signal }) => f.targetOptions.connectStream(signal),
+    closePortalLease: (_owner, lease) => leasesClosed.push(lease),
+  } });
+  t.after(() => portal.close());
+  const port = await listen(t, http.createServer((req, res) => {
+    if (req.url === '/login') portal.completeAuthentication(req, res, { subject: 'fixture' });
+    else portal.handleHttp(req, res);
+  }));
+  async function visit(url, { cookie, body, signal } = {}) {
+    const headers = { host: url.host, origin: url.origin, ...(cookie && { cookie }),
+      ...(body && { 'content-type': 'application/json' }) };
+    const req = http.request({ host: '127.0.0.1', port, path: url.pathname, headers, signal,
+      method: body ? 'POST' : 'GET', agent: false });
+    const reply = once(req, 'response');
+    req.end(body && JSON.stringify(body));
+    const [res] = await reply;
+    const chunks = [];
+    for await (const chunk of res) chunks.push(chunk);
+    return { status: res.statusCode, cookie: res.headers['set-cookie']?.[0].split(';', 1)[0],
+      body: Buffer.concat(chunks).toString() };
+  }
+  const { cookie } = await visit(new URL('/login', control));
+  async function open() {
+    const res = await visit(new URL('/remote/api/open', control), { cookie, body: { device_id: 'fixture' } });
+    return new URL(JSON.parse(res.body).entry_url);
+  }
+
+  const first = await open();
+  const controller = new AbortController();
+  const entry = visit(first, { body: { proof: first.hash.slice(1) }, signal: controller.signal });
+  const targetClosed = once(await pending.promise, 'close');
+  controller.abort();
+  await assert.rejects(entry, { name: 'AbortError' });
+  await targetClosed;
+  assert.deepEqual(leasesClosed, ['1']);
+  assert.equal((await visit(first)).status, 404);
+
+  const next = await open();
+  const done = await visit(next, { body: { proof: next.hash.slice(1) } });
+  assert.equal(done.status, 204);
+  assert.equal((await visit(new URL('/', next), { cookie: done.cookie })).body, 'active view');
+  assert.deepEqual(leasesClosed, ['1']);
 });

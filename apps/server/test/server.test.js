@@ -346,6 +346,55 @@ test('hub reports host_offline and can fall back to the stored copy', async () =
   }
 });
 
+test('a disconnected live-fetch caller releases its command and a late result is ignored', async () => {
+  const hub = await startHub();
+  try {
+    const { token, device } = await registerDevice(hub.url, 'mac-mini');
+    const parked = hub.app.hub.park(device.id, 5000);
+    const viewer = new AbortController();
+    const closed = new Promise((resolve) => {
+      hub.app.server.once('request', (_req, res) => res.once('close', resolve));
+    });
+    const request = fetch(hub.url + '/v1/hub/sessions/sess-live/fetch', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${INSTANCE_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceId: device.id, timeoutMs: 30000 }),
+      signal: viewer.signal,
+    });
+    const { command } = await parked;
+    assert.equal(hub.app.hub.pending.size, 1);
+    viewer.abort();
+    await assert.rejects(request, { name: 'AbortError' });
+    await closed;
+    assert.equal(hub.app.hub.pending.size, 0);
+    const late = await call(hub.url, `/v1/host/commands/${command.id}/result`, {
+      method: 'POST', token, body: { ok: true },
+    });
+    assert.equal(late.status, 404);
+    assert.equal(late.json.error.code, 'unknown_command');
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('hub shutdown settles live-fetch requests awaiting a host result', async () => {
+  const hub = await startHub();
+  try {
+    const { device } = await registerDevice(hub.url, 'mac-mini');
+    const parked = hub.app.hub.park(device.id, 5000);
+    const request = call(hub.url, '/v1/hub/sessions/sess-live/fetch', {
+      method: 'POST', headers: { connection: 'close' }, body: { deviceId: device.id, timeoutMs: 30000 },
+    });
+    await parked;
+    const [response] = await Promise.all([request, hub.app.close()]);
+    assert.equal(response.status, 503);
+    assert.equal(response.json.error.code, 'server_closed');
+    assert.equal(hub.app.hub.pending.size, 0);
+  } finally {
+    await hub.stop();
+  }
+});
+
 test('SSE stream delivers session.updated', async () => {
   const hub = await startHub();
   try {

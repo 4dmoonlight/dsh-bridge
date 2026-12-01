@@ -117,6 +117,11 @@ Only the newest poll for a device receives commands; a new poll cancels the old 
   see a timeout where an offline host would have produced the stored copy;
 - host reports failure → `502`.
 
+If the requesting client disconnects, the Hub releases its pending command and
+timer immediately. A host posting the result afterward receives
+`404 unknown_command`. A Hub shutdown ends outstanding fetches with
+`503 server_closed`.
+
 ## Errors
 
 ```json
@@ -216,6 +221,8 @@ two data socket legs, using bounded base64 chunks and flow-control acknowledgmen
   Hub, which relays only to the TLS certificate pinned for the leased target.
   Targets receive normal synthetic loopback Host/Origin and native MUX frames.
   Sign-out, lease expiry, or target generation loss ends relay access.
+  If the browser disconnects during entry before the view cookie is sent, the
+  Hub cancels target activation and releases the lease. Open a new view to retry.
 
 ## Versioning
 

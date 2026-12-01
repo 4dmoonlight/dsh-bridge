@@ -27,5 +27,15 @@ jobs:
       - name: swift test
         working-directory: apps/macos
         run: swift test
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Exercise live session fetch and offline fallback
+        run: |
+          export DSH_SESSIONS_DIR="$RUNNER_TEMP/dsh-sessions"
+          session="$DSH_SESSIONS_DIR/workspace/ci-session"
+          mkdir -p "$session"
+          echo '{"type":"session","version":4,"id":"ci-session","createdAt":1767225600000,"cwd":"/workspace"}' > "$session/session.v4.jsonl"
+          bash scripts/e2e.sh
       - name: installer dry-run (bash 3.2)
         run: bash install.sh all --dry-run

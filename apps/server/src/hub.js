@@ -16,10 +16,11 @@ export class HubHub {
     this.onlineWindowMs = options.onlineWindowMs ?? 60000;
     /** @type {Map<string, {deliver: (command: any) => boolean, cancel: () => void}>} */
     this.waiters = new Map();
-    /** @type {Map<string, {resolve: Function, reject: Function, timer: NodeJS.Timeout, deviceId: string}>} */
+    /** @type {Map<string, {resolve: Function, reject: Function, deviceId: string}>} */
     this.pending = new Map();
     /** @type {Map<string, string>} deviceId -> lastSeen ISO */
     this.online = new Map();
+    this.closed = false;
   }
 
   isOnline(deviceId) {
@@ -50,6 +51,7 @@ export class HubHub {
    * @returns {Promise<{command: any} | null>}
    */
   park(deviceId, waitMs, signal) {
+    if (this.closed) throw new HttpError(503, 'server_closed');
     this.markSeen(deviceId);
     this.waiters.get(deviceId)?.cancel();
 
@@ -98,8 +100,11 @@ export class HubHub {
    * @param {string} method
    * @param {Record<string, unknown>} params
    * @param {number} [timeoutMs]
+   * @param {AbortSignal} [signal] The HTTP caller can stop waiting after dispatch.
    */
-  dispatch(deviceId, method, params, timeoutMs = this.commandTimeoutMs) {
+  dispatch(deviceId, method, params, timeoutMs = this.commandTimeoutMs, signal) {
+    if (this.closed) throw new HttpError(503, 'server_closed');
+    signal?.throwIfAborted();
     if (!this.isOnline(deviceId)) {
       throw new HttpError(409, 'host_offline', `device ${deviceId} is not connected`);
     }
@@ -111,12 +116,23 @@ export class HubHub {
     if (!waiter.deliver(command)) throw new HttpError(409, 'host_offline', 'poll closed while dispatching');
 
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const finish = (settle, value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
         this.pending.delete(id);
-        reject(new HttpError(504, 'host_timeout', `no result for ${method}`));
+        settle(value);
+      };
+      const onAbort = () => finish(reject, signal.reason);
+      const timer = setTimeout(() => {
+        finish(reject, new HttpError(504, 'host_timeout', `no result for ${method}`));
       }, timeoutMs);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer, deviceId });
+      this.pending.set(id, {
+        deviceId,
+        resolve: (value) => finish(resolve, value),
+        reject: (error) => finish(reject, error),
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -129,14 +145,12 @@ export class HubHub {
     const entry = this.pending.get(commandId);
     if (!entry) throw new HttpError(404, 'unknown_command', commandId);
     if (entry.deviceId !== deviceId) throw new HttpError(403, 'wrong_device');
-    clearTimeout(entry.timer);
-    this.pending.delete(commandId);
     entry.resolve(payload);
   }
 
   close() {
-    for (const [, entry] of this.pending) clearTimeout(entry.timer);
-    this.pending.clear();
+    this.closed = true;
+    for (const entry of this.pending.values()) entry.reject(new HttpError(503, 'server_closed'));
     for (const [, waiter] of this.waiters) waiter.cancel();
     this.waiters.clear();
   }

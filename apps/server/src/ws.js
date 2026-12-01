@@ -343,11 +343,14 @@ class WebSocketConnection {
     /** Set while a fragmented text message is being assembled. */
     this.fragments = null;
     this.lastPongAt = Date.now();
-    this.closeSent = false;
     this.closed = false;
+    this.destroyTimer = null;
 
     socket.setNoDelay?.(true);
     socket.on('data', (chunk) => this.feedData(chunk));
+    socket.on('end', () => {
+      if (!this.closed) this.#destroy();
+    });
     socket.on('close', () => this.#destroy());
     socket.on('error', () => this.#destroy());
   }
@@ -406,7 +409,7 @@ class WebSocketConnection {
         this.lastPongAt = Date.now();
         break;
       case OPCODE.close:
-        this.#onClose(frame.payload);
+        this.close(frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : 1000);
         break;
       default:
         throw new WsFrameError(`unsupported opcode ${frame.opcode}`);
@@ -422,23 +425,6 @@ class WebSocketConnection {
       return;
     }
     if (message && message.type === 'ping') this.sendJson({ type: 'pong' });
-  }
-
-  /** @param {Buffer} payload */
-  #onClose(payload) {
-    let code = 1000;
-    if (payload.length >= 2) code = payload.readUInt16BE(0);
-    if (!this.closeSent) this.closeSent = true;
-    if (!this.closed) {
-      this.sendRaw(encodeFrame(OPCODE.close, closePayload(code, '')));
-      this.closed = true;
-      this.hub.remove(this);
-      try {
-        this.socket.end();
-      } catch {
-        this.socket.destroy();
-      }
-    }
   }
 
   /** @param {Buffer} frame */
@@ -462,39 +448,41 @@ class WebSocketConnection {
   }
 
   /**
-   * Server-initiated close handshake: send Close, then FIN the TCP stream.
+   * Flush the Close frame and finish the socket, even if the peer never sends FIN.
    * @param {number} [code]
    * @param {string} [reason]
    */
   close(code = 1000, reason = '') {
     if (this.closed) return;
-    if (!this.closeSent) {
-      this.closeSent = true;
-      this.sendRaw(encodeFrame(OPCODE.close, closePayload(code, reason)));
-    }
-    this.closed = true;
-    this.hub.remove(this);
+    this.sendRaw(encodeFrame(OPCODE.close, closePayload(code, reason)));
+    this.#release();
+    this.destroyTimer = setTimeout(() => this.#destroy(), 1000);
+    this.destroyTimer.unref?.();
     try {
-      this.socket.end();
+      this.socket.end(() => this.#destroy());
     } catch {
-      this.socket.destroy();
+      this.#destroy();
     }
-    const timer = setTimeout(() => this.socket.destroy(), 1000);
-    timer.unref?.();
   }
 
   /** Abrupt teardown, used on hub shutdown. */
   terminate(code = 1001, reason = '') {
-    if (!this.closeSent) this.sendRaw(encodeFrame(OPCODE.close, closePayload(code, reason)));
-    this.closeSent = true;
+    this.sendRaw(encodeFrame(OPCODE.close, closePayload(code, reason)));
     this.#destroy();
   }
 
-  #destroy() {
-    if (this.closed && !this.hub.connections.has(this)) return;
+  #release() {
+    if (this.closed) return;
     this.closed = true;
+    this.buffer = Buffer.alloc(0);
     this.fragments = null;
     this.hub.remove(this);
+  }
+
+  #destroy() {
+    this.#release();
+    clearTimeout(this.destroyTimer);
+    this.destroyTimer = null;
     this.socket.destroy();
   }
 }

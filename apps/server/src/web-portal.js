@@ -272,7 +272,13 @@ export function createWebPortal({ options, relay }) {
       }
       view.state = 'connecting';
       view.ticketHash = null;
+      // The consumed proof cannot be retried. Revoke the lease if the browser
+      // leaves before we finish sending its view cookie, including during TLS.
+      res.once('close', () => {
+        if (!res.writableFinished) dropView(view);
+      });
       try {
+        if (res.destroyed) throw new Error('Portal closed');
         view.proxy = createPortalProxy({ authority: view.authority, externalOrigin: view.origin, grant: view.grant,
           fingerprint: view.fingerprint, connectStream: signal => relay.connectPortalStream(view.owner.id, view.leaseId, { signal }) });
         view.grant = null;
