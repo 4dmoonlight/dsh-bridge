@@ -6,19 +6,24 @@
 
 ## 安装
 
+需要支持 Web 的 DSH（已用 0.2.2-rc.5 验证）。
+
 ```bash
 git clone https://github.com/4dmoonlight/dsh-bridge.git
 cd dsh-bridge/packages/dsh-cross-device
 ./scripts/install.sh
 ```
 
-默认装进 `~/.dsh/profiles/web`。装到别的 profile:
+脚本用 `dsh plugin add link:<本目录>` 把插件注册成 profile 的 pnpm 依赖，同时写进 `dsh.profile.bundles`，并清理旧版脚本留下的手写挂载行。默认装进 `~/.dsh/profiles/web`，装到别的 profile 时名字或路径都可以:
 
 ```bash
+DSH_PROFILE=desktop ./scripts/install.sh
 DSH_PROFILE=~/.dsh/profiles/desktop ./scripts/install.sh
 ```
 
-需要支持 Web 的 DSH（已用 0.2.2-rc.5 验证）；使用默认回环监听即可。**重启 DSH 生效**，侧边栏会出现 `⇄` 图标。
+插件以软链方式挂载，**克隆目录不能移动或删除**；升级就是 `git pull` 后重启 DSH。不要手工把插件拷贝进 `node_modules/`:pnpm 会把它当多余包，下一次 `dsh plugin add` 或 dshmarket 安装就清掉。
+
+**重启 DSH 生效**，侧边栏会出现 `⇄` 图标。
 
 ## 配置
 
@@ -49,6 +54,8 @@ DSH_PROFILE=~/.dsh/profiles/desktop ./scripts/install.sh
 ```bash
 ./scripts/install.sh --uninstall
 ```
+
+脚本会 `dsh plugin remove dsh-cross-device` 并移除残留软链。设备配置保留在 `~/.dsh/cross-device`，要彻底清除请手动删除。
 
 ## 工作方式
 

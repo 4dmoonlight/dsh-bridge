@@ -57,4 +57,6 @@ jobs:
           echo '{"type":"session","version":4,"id":"ci-session","createdAt":1767225600000,"cwd":"/workspace"}' > "$session/session.v4.jsonl"
           bash scripts/e2e.sh
       - name: installer dry-run (bash 3.2)
-        run: bash install.sh all --dry-run
+        run: |
+          bash install.sh all --dry-run
+          bash -n packages/dsh-cross-device/scripts/install.sh

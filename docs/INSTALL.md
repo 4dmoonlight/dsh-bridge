@@ -63,6 +63,21 @@ On the Mac:
 ./install.sh mac --hub https://hub.example.com --token "<token>" --yes
 ```
 
+## DSH plugin
+
+The sidebar plugin that publishes this machine's sessions is installed separately,
+from its own directory:
+
+```bash
+cd packages/dsh-cross-device
+./scripts/install.sh                    # web profile
+DSH_PROFILE=desktop ./scripts/install.sh
+```
+
+It registers the plugin as a `link:` dependency of the DSH profile, so the clone
+must stay where it is; upgrade with `git pull` and restart DSH. See
+[packages/dsh-cross-device/README.md](../packages/dsh-cross-device/README.md).
+
 ## Manual (no LaunchAgents)
 
 ```bash
