@@ -72,6 +72,7 @@ window.__ModuleLoader__.load({
       invalid_pairing_card: '配对卡与当前设备或中继不匹配，请在对方 Mac 上重新获取。',
       pair_handshake_failed: '对端未接受设备认证。请确认双方均已导入对方的配对卡。',
       relay_bad_certificate: '对端证书与本机配对记录不一致或已过期。请在对方 Mac 核实身份。',
+      invalid_endpoint_proof: '对端地址签名无效，请核对设备身份。',
       device_not_paired: '请先在两台 Mac 上交换并导入对方的配对卡。',
       paired_plugin_required: '请更新 Hub 和对方的跨设备插件，再进行配对。',
       peer_key_changed: '设备指纹已变更。请在对方 Mac 上核实，解除旧配对后再导入新卡。',
@@ -81,6 +82,11 @@ window.__ModuleLoader__.load({
       frp_listener_unavailable: 'FRP 回环端口不可用，已启用加密中继备用线路。',
       device_offline: '对方设备已离线。',
       web_not_enabled: '对方设备的远程连接尚未就绪。',
+    }
+
+    const routeReasons = {
+      timeout: '连接超时', refused: '端口拒绝连接', dns: '域名解析失败', unreachable: '网络不可达',
+      authentication: '设备认证失败', unavailable: '线路不可用', cooldown: 'FRP 暂缓重试', frp_slow: 'Hub 先就绪',
     }
 
     function errorMessage(error) {
@@ -174,7 +180,7 @@ window.__ModuleLoader__.load({
         frp_local_port: data.frp_local_port || 51988,
         devices: google ? data.devices.filter((dev) => dev && typeof dev.device_id === 'string' && dev.device_id &&
           (dev.status === 'online' || dev.status === 'offline') && typeof dev.web_enabled === 'boolean')
-          .map(({ device_id, device_name, status, web_enabled, paired, route }) => ({ device_id, device_name, status, web_enabled, paired: paired === true, route })) : [],
+          .map(({ device_id, device_name, status, web_enabled, paired, route, diagnostics }) => ({ device_id, device_name, status, web_enabled, paired: paired === true, route, diagnostics })) : [],
       }
     }
 
@@ -240,10 +246,12 @@ window.__ModuleLoader__.load({
         const timer = window.setInterval(() => void refresh(), 15000)
         const onFocus = () => { void refresh() }
         window.addEventListener('focus', onFocus)
+        window.addEventListener('online', onFocus)
         return () => {
           panel.current = null
           window.clearInterval(timer)
           window.removeEventListener('focus', onFocus)
+          window.removeEventListener('online', onFocus)
           cancelLoad(instance)
           instance.action?.controller.abort()
           closeTab(instance.action?.tab)
@@ -373,7 +381,7 @@ window.__ModuleLoader__.load({
       function saveEndpoint() {
         void run('web', async ({ controller }) => {
           requireOk(await request('/web/pair/frp', controller.signal, { endpoint: endpoint.trim() }))
-          return () => { setCard(''); setEndpoint(null); return { text: 'FRP 设置已保存。地址更改后，请在对方重新导入本机配对卡。' } }
+          return () => { setCard(''); setEndpoint(null); return { text: 'FRP 设置已保存。新版插件会在下次连接时验证新地址。' } }
         })
       }
 
@@ -460,6 +468,9 @@ window.__ModuleLoader__.load({
               !device.web_enabled ? h('span', { style: S.tag }, '远程连接未就绪') : null,
             ),
             device.route ? message(device.route === 'frp' ? '当前线路：FRP · 端到端加密' : '当前线路：Hub · 端到端加密') : null,
+            device.diagnostics ? message('最近连接 ' + (device.diagnostics.last_route === 'frp' ? 'FRP' : 'Hub') + ' · ' + device.diagnostics.elapsed_ms + ' ms' +
+              (device.diagnostics.fallback_reason ? ' · ' + (routeReasons[device.diagnostics.fallback_reason] || '线路切换') : '') +
+              (device.diagnostics.connection_id ? ' · 日志编号 ' + device.diagnostics.connection_id : '')) : null,
             button('导入配对卡', { disabled: busy || !peerCard.trim(), onClick: () => pairPeer(device, false) }),
             device.paired ? button('解除配对', { disabled: busy, onClick: () => pairPeer(device, true) }) : null,
             button('打开 Web', { disabled: webDisabled || !ready(device), 'aria-label': '在新标签页打开 ' + deviceName(device) + ' 的 DSH Web', onClick: () => openDevice(device) }),

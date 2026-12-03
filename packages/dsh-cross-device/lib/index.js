@@ -14,6 +14,8 @@ import { homedir, hostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { scanAllSessions, listSessionFiles, parseSessionFile } from './scan.js'
 import { createHubClient } from './hub-client.js'
+import { stateReader } from './state-reader.js'
+import { connectionLog } from './connection-log.js'
 import { registerWebAccess } from './web-access.js'
 
 export const name = 'dsh-cross-device'
@@ -97,6 +99,7 @@ export function apply(ctx) {
   const state = loadState()
 
   const client = createHubClient({ getConfig: () => config })
+  const readSidebar = stateReader(connectionLog(STATE_DIR), 'sidebar')
 
   let stopped = false
   let queued = []
@@ -445,7 +448,8 @@ export function apply(ctx) {
           return
         }
         try {
-          json(res, 200, await client.sidebar())
+          const scope = JSON.stringify([config.hub_url, config.hub_token])
+          json(res, 200, await readSidebar(scope, cursor => client.sidebar(cursor)))
         } catch (err) {
           json(res, err.status === 401 ? 401 : 502, { error: { code: err.message || 'hub_error' } })
         }

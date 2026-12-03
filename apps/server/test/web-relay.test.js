@@ -418,3 +418,23 @@ test('mux lease pairs matching binary carriers and still accepts a legacy viewer
   send(old.viewer, { type: 'data', data: 'YQ==' });
   assert.deepEqual(await old.target.nextJson(), { type: 'data', data: 'YQ==' });
 });
+
+test('Google discovery catches up only same-account peers and recalculates offline state at read time', async t => {
+  let now = NOW;
+  const hub = await fixture(t, { now: () => new Date(now) });
+  const read = (user, cursor) => call(hub.url, PATH + '/devices?since=' + cursor, { token: user.token });
+  const first = (await read(hub.owner, 'start')).json;
+  assert.equal(first.mode, 'snapshot');
+  const updated = await call(hub.url, '/api/v1/web/presence', {
+    token: hub.target.token, method: 'POST', body: { device_name: 'Updated name', web_url: null },
+  });
+  assert.equal(updated.status, 200);
+  const delta = (await read(hub.owner, first.cursor)).json;
+  assert.equal(delta.mode, 'delta');
+  assert.deepEqual(delta.devices.map(d => [d.device_id, d.device_name, d.status]), [[hub.target.device_id, 'Updated name', 'online']]);
+  assert.equal((await read(hub.outsider, delta.cursor)).json.mode, 'snapshot');
+  now += 600000;
+  const idle = (await read(hub.owner, delta.cursor)).json;
+  assert.deepEqual(idle.devices, []);
+  assert.equal(idle.members.find(d => d.device_id === hub.target.device_id).status, 'offline');
+});

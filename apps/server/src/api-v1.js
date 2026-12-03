@@ -28,7 +28,7 @@ const PAIRING_TTL_MS = 10 * 60 * 1000;
 const CLAIM_LIMIT_PER_MINUTE = 12;
 
 export function createApiV1(options) {
-  const { db, ws, instanceToken } = options;
+  const { db, ws, instanceToken, stateHistory } = options;
   const bodyLimit = options.bodyLimit ?? 16 * 1024 * 1024;
 
   // 滑动窗口限流:只记最近一分钟的认领尝试。
@@ -147,7 +147,9 @@ export function createApiV1(options) {
         throw new HttpError(400, 'invalid_platform', `platform must be one of ${[...PLATFORMS].join(', ')}`);
       }
 
+      const known = db.getDevice(deviceId);
       const device = db.upsertDevice({ deviceId, deviceName, platform });
+      stateHistory.touch('sidebar', known ? null : deviceId);
       ws.broadcast({
         type: 'device_updated',
         device_id: device.device_id,
@@ -178,6 +180,7 @@ export function createApiV1(options) {
       });
 
       const result = db.syncSessions({ deviceId, sessions });
+      if (result.accepted.length) stateHistory.touch('sidebar', deviceId);
       for (const sessionId of result.accepted) {
         const session = db.getSession(sessionId);
         if (!session) continue;
@@ -240,6 +243,7 @@ export function createApiV1(options) {
       const result = db.insertMessages({ sessionId, deviceId, messages });
       const session = db.getSession(sessionId);
 
+      if (result.inserted.length) stateHistory.touch('sidebar', deviceId);
       for (const message of result.inserted) {
         ws.broadcast({
           type: 'new_message',
@@ -278,7 +282,9 @@ export function createApiV1(options) {
     }
 
     if (method === 'GET' && path === '/api/v1/sidebar') {
-      sendJson(res, 200, { devices: db.sidebar() });
+      const since = url.searchParams.get('since');
+      sendJson(res, 200, since === null ? { devices: db.sidebar() } :
+        stateHistory.read('sidebar', since, db.listDevices(), row => db.withSessions(row), row => row));
       return true;
     }
 

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash, X509Certificate } from 'node:crypto'
+import { createHash, sign, X509Certificate } from 'node:crypto'
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -104,7 +104,14 @@ export async function registerRelayHost(hub, token, fingerprint, { portalAccess,
   const frame = { type: 'host', token, fingerprint }
   // An explicit false would break legacy Hubs' exact normal-mode frame shape.
   if (portalAccess === true) frame.portal_access = true
-  if (paired) return openRelay(hub, { ...frame, mux: true, paired: true }, 'ready', callbacks)
+  if (paired) {
+    const registration = { ...frame, mux: true, paired: true }
+    try { return await openRelay(hub, { ...registration, route_proofs: true }, 'ready', callbacks) }
+    catch (error) {
+      if (error.message !== 'invalid_auth') throw error
+      return openRelay(hub, registration, 'ready', callbacks)
+    }
+  }
   try { return await openRelay(hub, { ...frame, mux: true }, 'ready', callbacks) }
   catch (error) {
     if (error.message !== 'invalid_auth') throw error
@@ -239,8 +246,10 @@ export async function generateRelayPem() {
 }
 
 export function relayCertificate({ key, cert }) {
-  const fingerprint = createHash('sha256').update(new X509Certificate(cert).raw).digest('hex')
-  return { fingerprint, context: createSecureContext({ key, cert, minVersion: 'TLSv1.3' }) }
+  const der = new X509Certificate(cert).raw
+  const fingerprint = createHash('sha256').update(der).digest('hex')
+  return { fingerprint, publicCert: der.toString('base64url'),
+    signEndpoint: bytes => sign('sha256', bytes, key).toString('base64url'), context: createSecureContext({ key, cert, minVersion: 'TLSv1.3' }) }
 }
 
 export async function createRelayCertificate() {

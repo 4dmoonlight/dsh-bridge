@@ -1,9 +1,11 @@
 /** Google-bound discovery and automatic hosting for paired Macs. */
 import { createHubClient } from './hub-client.js'
 import { createGoogleWebLogin, GOOGLE_HANDOFF, serveGoogleHandoff } from './google-web.js'
+import { stateReader } from './state-reader.js'
+import { connectionLog } from './connection-log.js'
 import { createRelayController } from './relay-control.js'
 
-import { DEFAULT_FRP_LOCAL_PORT, frpEndpoint, loadDeviceCertificate, pairingCard, readPairingCard } from './device-pair.js'
+import { DEFAULT_FRP_LOCAL_PORT, frpEndpoint, loadDeviceCertificate, mergeEndpoint, pairingCard, readPairingCard } from './device-pair.js'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -54,8 +56,21 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
   let heartbeat = Promise.resolve()
   const disposers = []
   let cached
+  const log = connectionLog(stateDirectory)
+  const readDevices = stateReader(log, 'presence')
   const pairing = {
+    log,
+    updateEndpoint(owner, peer, endpoint, revision) {
+      const current = requireGoogleIdentity()
+      const known = current.paired_peers?.find(p => p.device_id === peer.device_id)
+      if (hubRoot(current.hub_url) !== owner.hub || current.device_id !== owner.deviceId ||
+          known?.fingerprint !== peer.fingerprint) throw failure('device_not_paired', 403)
+      const updated = mergeEndpoint(known, endpoint, revision)
+      if (updated !== known) saveIdentity({ ...current, paired_peers: current.paired_peers.map(p => p === known ? updated : p) })
+      return updated
+    },
     localPort: Number(process.env.DSH_BRIDGE_FRP_LOCAL_PORT || DEFAULT_FRP_LOCAL_PORT),
+    frpRevision: () => identityOf(getConfig())?.frp_revision || 0,
     frpEndpoint: () => identityOf(getConfig())?.frp_endpoint || '',
     peer: id => identityOf(getConfig())?.paired_peers?.find(p => p.device_id === id),
     certificate(identity) {
@@ -159,7 +174,8 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     if (identity?.login_provider !== 'google') return { ...result, ...localControl() }
     let data
     try {
-      data = await forDevice(identity, 'GET', '/relay/devices')
+      data = await readDevices(JSON.stringify([identity.hub_url, identity.token]),
+        cursor => forDevice(identity, 'GET', '/relay/devices?since=' + encodeURIComponent(cursor)))
       if (!Array.isArray(data?.devices)) throw failure('invalid_hub_response', 502)
     } catch (err) {
       // Keep local sharing controls available even when the Hub is unreachable.
@@ -171,7 +187,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       typeof d.device_name === 'string' && (d.status === 'online' || d.status === 'offline'),
     ).map(d => ({
       device_id: d.device_id, device_name: d.device_name, status: d.status,
-      web_enabled: d.web_enabled === true, paired: Boolean(pairing.peer(d.device_id)), route: relay.route(d.device_id),
+      web_enabled: d.web_enabled === true, paired: Boolean(pairing.peer(d.device_id)), route: relay.route(d.device_id), diagnostics: relay.diagnostics(d.device_id),
     }))
     return { ...result, ...localControl(data.control_ready === true) }
   }
@@ -208,7 +224,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       throw failure('invalid_device_id')
     }
     return relay.open(relayIdentity(identity), body.device_id,
-      data => forDevice(identity, 'POST', '/relay/open', data),
+      data => forDevice(identity, 'POST', '/relay/open?route_proof=1', data),
       data => forDevice(identity, 'POST', '/relay/close', data))
   }
 
@@ -250,7 +266,8 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       throw failure('invalid_frp_endpoint')
     }
     if (identity.frp_endpoint !== endpoint) {
-      saveIdentity({ ...identity, frp_endpoint: endpoint })
+      saveIdentity({ ...identity, frp_endpoint: endpoint, frp_revision: Math.max(Date.now(), (identity.frp_revision || 0) + 1) })
+      log('endpoint.configured')
       relay.reset()
     }
     return { ok: true }
@@ -260,17 +277,24 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     const identity = requireGoogleIdentity()
     const id = body.device_id
     if (typeof id !== 'string' || !DEVICE_ID.test(id) || id === identity.device_id) throw failure('invalid_device_id')
-    const peers = (identity.paired_peers || []).filter(p => p.device_id !== id)
+    let next
     if (body.remove !== true) {
-      const next = readPairingCard(body.card, identity.hub_url, id)
+      next = readPairingCard(body.card, identity.hub_url, id)
       const known = pairing.peer(id)
       if (known && known.fingerprint !== next.fingerprint) throw failure('peer_key_changed', 409)
-      if (peers.length >= 128) throw failure('pair_limit', 409)
+      if (!known && (identity.paired_peers?.length || 0) >= 128) throw failure('pair_limit', 409)
       const rows = await forDevice(identity, 'GET', '/relay/devices')
       if (!rows?.devices?.some(row => row.device_id === id)) throw failure('device_not_found', 404)
-      peers.push(next)
     }
-    saveIdentity({ ...identity, paired_peers: peers })
+    const current = requireGoogleIdentity()
+    if (current.device_id !== identity.device_id || current.token !== identity.token) throw failure('web_busy', 409)
+    const peers = (current.paired_peers || []).filter(p => p.device_id !== id)
+    if (next) {
+      const latest = current.paired_peers?.find(p => p.device_id === id)
+      peers.push(latest?.endpoint_revision !== undefined ? latest : next)
+    }
+    saveIdentity({ ...current, paired_peers: peers })
+    log(next ? 'pair.saved' : 'pair.removed')
     relay.reset()
     return { ok: true }
   }, true)

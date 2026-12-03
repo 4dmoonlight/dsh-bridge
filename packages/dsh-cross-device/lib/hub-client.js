@@ -51,7 +51,7 @@ export function createHubClient({ getConfig, redirect = 'follow' }) {
     syncSessions: (payload) => request('POST', '/api/v1/sessions/sync', payload),
     pushMessages: (sessionId, payload) =>
       request('POST', '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/messages', payload),
-    sidebar: () => request('GET', '/api/v1/sidebar'),
+    sidebar: cursor => request('GET', '/api/v1/sidebar' + (cursor ? '?since=' + encodeURIComponent(cursor) : '')),
     messages: (sessionId, sinceSeq, limit) =>
       request(
         'GET',

@@ -59,7 +59,7 @@ multi-tenant. Offline session snapshots are readable by the Hub. Paired Mac Web 
   requires a locally pinned viewer certificate for each desktop connection.
   Removing a pairing closes active connections and blocks that peer from reconnecting.
 - The viewing browser connects to a temporary loopback port and a fresh
-  per-view hostname under .localhost for browser cookie isolation. For paired Mac access the plugins use TLS 1.3 with mutual certificate pinning. The pins come from locally imported device cards. Native DSH cookies and browser content stay inside the device channel. Google identity and short-lived leases govern admission. FRP and Hub relay operators can still observe metadata and disrupt availability. Enabling the separate browser portal grants the Hub access as described below.
+  per-view hostname under .localhost for browser cookie isolation. For paired Mac access the plugins use TLS 1.3 with mutual certificate pinning. The pins come from locally imported device cards. A changed FRP endpoint must carry the pinned target’s signature over a fresh viewer challenge. The Hub can see the signed public endpoint. Pairing keys and native Web content remain on the Macs. Native DSH cookies and browser content stay inside the device channel. Google identity and short-lived leases govern admission. FRP and Hub relay operators can still observe metadata and disrupt availability. Enabling the separate browser portal grants the Hub access as described below.
 - The plugin requires same-origin DSH owner admission and local loopback for pairing
   changes and the separate portal switch. The relay gates every browser request, forwards only to the
   target's fixed DSH listener and blocks the target's Cross-device settings

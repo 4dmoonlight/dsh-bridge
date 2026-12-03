@@ -62,7 +62,7 @@ GUI: `~/.local/bin/dsh-bridge ui`.
 
 ## Open remote DSH in the browser
 
-Update the Hub and both Mac plugins, sign in with the same Google account and exchange public pairing cards. Each paired Mac can then open the other’s native DSH Web. Hosting resumes when DSH restarts. Unpair a device to revoke its access. The plugins authenticate each other with locally pinned certificates. A configured FRP route takes priority, with end-to-end encrypted Hub fallback. See [pairing and FRP setup](docs/WEB-ACCESS.md).
+Update the Hub and both Mac plugins, sign in with the same Google account and exchange public pairing cards. Each paired Mac can then open the other’s native DSH Web. Hosting resumes when DSH restarts. Unpair a device to revoke its access. The plugins authenticate each other with locally pinned certificates. FRP gets a head start while a slow path triggers encrypted Hub fallback. The next connection verifies address changes automatically. Device rows show elapsed time, fallback reason and a shared log ID. See [pairing and connection diagnostics](docs/WEB-ACCESS.md#connection-diagnostics).
 
 An optional Hub portal lets a phone or another computer connect with Google
 using only a browser. The target must opt in separately, and the server can

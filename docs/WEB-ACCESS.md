@@ -2,7 +2,7 @@
 
 1. Update the Hub and both Cross-device plugins. Sign into the same Hub with the same Google account on each Mac. Google identifies devices eligible for pairing.
 2. To use FRP, set **本机 FRP 公网地址** on each Mac that will host views, for example `frp.example.com:6002`. Choose a distinct allowed TCP port for each Bridge and each mobile plugin. Save before exchanging cards. An empty address selects the encrypted Hub route.
-3. On each Mac, click **显示本机配对卡**. Exchange the two public cards over a trusted channel such as AirDrop. Paste the other Mac’s card into **对方配对卡** and click **导入配对卡** beside its Google-discovered device. This pins each device’s certificate locally. A card includes its Hub, device ID, certificate fingerprint and optional FRP address. After changing the FRP address, reimport that Mac’s card.
+3. On each Mac, click **显示本机配对卡**. Exchange the two public cards over a trusted channel such as AirDrop. Paste the other Mac’s card into **对方配对卡** and click **导入配对卡** beside its Google-discovered device. This pins each device’s certificate locally. A card includes its Hub, device ID, certificate fingerprint and optional FRP address. On updated peers the target signs its current address for each new lease. Changing or clearing the address takes effect on the next open. Older peers use the address exchanged on their cards.
 4. Click **打开 Web** beside the paired Mac. The device row shows the active FRP or Hub route. The plugin hosts automatically after Google sign-in and restores access for paired Macs whenever DSH starts. **解除配对** removes a stored fingerprint and closes active views.
 
 ### FRP setup
@@ -11,7 +11,34 @@ With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed unde
 
 For an independently managed frpc, set `DSH_BRIDGE_FRPC_MODE=external` and map your public TCP port to `127.0.0.1:51988` on the target. `DSH_BRIDGE_FRP_LOCAL_PORT` overrides this loopback port when multiple DSH profiles share a Mac. Forward only to the Bridge listener. The listener checks the active Google lease and paired device certificate before admitting any HTTP/2 streams. The raw DSH Web port and native credentials stay local.
 
-The Hub must be online for authorization on both paths. FRP is tried first for each new carrier, with a bounded handshake. If unreachable, the plugins establish the same mutually authenticated TLS 1.3 session over the Hub relay. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
+The Hub must be online for authorization on both paths. FRP gets a 350 ms head start. A failure starts Hub preparation immediately. A slow attempt can continue while the Hub also establishes mutual TLS. Only one path sends the lease admission preface. After two FRP failures or slow races, the Hub gets a 1.2 s head start for 30 s. Changing network interfaces or the endpoint resets that history. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
+
+## Connection diagnostics
+
+The device row shows the current carrier, the last successful connection’s handshake time and its 24-character log ID. The ID is a truncated, domain-separated hash of the lease ID. It grants no access. A reopened view receives a new lease, while a carrier reconnect inside a view keeps the ID.
+
+The Hub emits one JSON object per event on stdout. The installed systemd service sends stdout to the journal, whose retention follows the server’s journald configuration. Each Mac plugin writes newline-delimited JSON to `~/.dsh/cross-device/connections.jsonl` with mode 0600. At 1 MiB it keeps the previous file as `connections.jsonl.1`. Collect both Macs’ files for a timeline across the three processes. Timestamps are UTC; elapsed times are measured locally.
+
+On the Hub, paste the log ID from the device row after `cid=` and search the intended time window:
+
+```sh
+cid=0123456789abcdef01234567
+journalctl -u dsh-bridge.service --since '24 hours ago' -o cat --grep="$cid"
+```
+
+On either Mac, use the same ID. This command also works before the first rotation:
+
+```sh
+cid=0123456789abcdef01234567
+rg --no-filename --fixed-strings "$cid" "$HOME/.dsh/cross-device" -g 'connections.jsonl*'
+```
+
+- `lease.open` and `lease.close` delimit authorization on the Hub. `hub.carrier_requested` means a standby was prepared. `route.selected` on the viewer identifies the actual path. The target records `carrier.accept` or `carrier.rejected` when it can associate a request with a lease.
+- `route.failed` records a bounded reason such as `dns`, `refused`, `timeout` or `authentication`. `frp_slow` means Hub won the race. `cooldown` means recent failures gave the Hub a head start. `endpoint.updated` confirms a verified address change.
+- For missed state changes, search the plugin file for `state.catchup` or `state.resync`. The `feed`, `cursor_seq` and `changed_rows` fields distinguish Google presence from the sync sidebar. An expired cursor or Hub restart triggers a fresh snapshot. Session lists are refreshed per changed device. Commands and terminal input are never replayed.
+- Connection diagnostics contain only event names, correlation IDs, timing, route and bounded status fields. Device keys, tokens, addresses, request URLs, session content and terminal input are excluded. Local files are bounded and best effort. Long-term storage can ingest the existing JSON stream without changing the protocol.
+
+The field selection follows the [OpenTelemetry log data model](https://opentelemetry.io/docs/specs/otel/logs/data-model/) and the [OWASP guidance on log content](https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html#data-to-exclude).
 
 ## Browser-only entry (optional)
 

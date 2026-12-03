@@ -447,11 +447,11 @@ export class HubDb {
    * Status is recomputed here so a stale 'online' row cannot leak out.
    */
   sidebar() {
-    const nowMs = this.#date().getTime();
-    return this.statements.listDevices.all().map((row) => ({
-      ...publicDevice(row, nowMs),
-      sessions: this.statements.listDeviceSessions.all(row.device_id).map(publicSession),
-    }));
+    return this.listDevices().map(row => this.withSessions(row));
+  }
+
+  withSessions(device) {
+    return { ...device, sessions: this.statements.listDeviceSessions.all(device.device_id).map(publicSession) };
   }
 
   close() {

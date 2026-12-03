@@ -1,7 +1,8 @@
 // TLS 1.3 with mutually pinned device certificates. The fixed-size lease preface
 // and admission byte are inside TLS. Browser bytes start only after admission.
 import { connect, createServer } from 'node:net'
-import { once } from 'node:events'
+import { addAbortListener, once } from 'node:events'
+import { failureReason } from './connection-log.js'
 import { createHash } from 'node:crypto'
 import { acceptMux } from './relay-mux.js'
 import { relayClientTls, relayServerTls, peerFingerprint, relayError } from './relay-transport.js'
@@ -38,7 +39,7 @@ function readBytes(socket, size) {
   })
 }
 
-export function createPairedHost({ certificate, peer, target, signal }) {
+export function createPairedHost({ certificate, peer, target, signal, log = () => {} }) {
   const leases = new Map()
   const sockets = new Set()
   let activeStreams = 0
@@ -61,13 +62,14 @@ export function createPairedHost({ certificate, peer, target, signal }) {
     sockets.add(raw)
     raw.on('error', () => {})
     raw.once('close', () => sockets.delete(raw))
-    let tls
+    let tls, admittedLeaseId = expectedLease
     try {
       tls = await relayServerTls(raw, certificate, true)
       const fingerprint = peerFingerprint(tls)
       const header = await readBytes(tls, 64)
       const id = header.subarray(0, 32).toString('ascii')
       const lease = leases.get(id)
+      if (lease) admittedLeaseId = id
       if (signal.aborted || !lease || expectedLease && id !== expectedLease || lease.info.expires_at <= Date.now() ||
           peer(lease.info.viewer_id)?.fingerprint !== fingerprint || !header.subarray(32).equals(binding(lease.info))) {
         throw relayError('device_not_paired', 403)
@@ -75,6 +77,7 @@ export function createPairedHost({ certificate, peer, target, signal }) {
       // Only a newly authenticated carrier for the same pair/lease can replace a dropped path.
       lease.socket?.destroy()
       lease.socket = tls
+      log('carrier.accept', { leaseId: id, route: expectedLease ? 'hub' : 'frp' })
       tls.once('close', () => { if (lease.socket === tls) lease.socket = null })
       tls.write(Buffer.from([ACK]))
       acceptMux(tls, stream => {
@@ -84,7 +87,13 @@ export function createPairedHost({ certificate, peer, target, signal }) {
         stream.once('close', () => { activeStreams-- })
         target.accept(lease.info, stream)
       })
-    } catch { tls?.destroy(); raw.destroy() }
+    } catch (error) {
+      if (admittedLeaseId && leases.has(admittedLeaseId)) {
+        log('carrier.rejected', { leaseId: admittedLeaseId, route: expectedLease ? 'hub' : 'frp', reason: failureReason(error) })
+      }
+      tls?.destroy()
+      raw.destroy()
+    }
   }
 
   return {
@@ -104,35 +113,114 @@ export function createPairedHost({ certificate, peer, target, signal }) {
       const timer = setTimeout(() => closeLease(info.lease_id), Math.max(0, info.expires_at - Date.now()))
       timer.unref()
       leases.set(info.lease_id, { info, timer, socket: null })
+      return true
     },
   }
 }
 
-export async function dialPaired({ peer, certificate, lease, relay, signal, onRoute }) {
-  async function authenticate(raw) {
-    let socket
-    try {
-      socket = await relayClientTls(raw, peer.fingerprint, certificate)
+// Race only preparation. Sending the admission preface on two paths would allow
+// a late standby to replace an already admitted HTTP/2 connection on the host.
+export async function selectCarrier({ prepare, admit, signal, prefer, standby, headStart, onFailure }) {
+  const attempts = new Map()
+  const controllers = new Map()
+  let winner, wake
+  const early = new Promise(resolve => { wake = resolve })
+  const timer = standby ? setTimeout(wake, headStart) : null
+  signal.addEventListener('abort', wake, { once: true })
+  function start(route, wait) {
+    const controller = new AbortController()
+    controllers.set(route, controller)
+    const pathSignal = AbortSignal.any([signal, controller.signal])
+    const promise = (async () => {
+      try {
+        if (wait) await early
+        pathSignal.throwIfAborted()
+        const socket = await prepare(route, pathSignal)
+        return { route, socket }
+      } catch (error) { return { route, error } }
+    })()
+    attempts.set(route, promise)
+  }
+  try {
+    start(prefer, false)
+    if (standby) start(standby, true)
+    while (attempts.size) {
+      const result = await Promise.race(attempts.values())
       signal.throwIfAborted()
+      attempts.delete(result.route)
+      if (result.error) {
+        onFailure(result.route, result.error)
+        wake()
+        if (!attempts.size) throw result.error
+        continue
+      }
+      // From this point a lost ACK is ambiguous. Never send the preface again
+      // on another candidate for this attempt.
+      try { await admit(result.socket) }
+      catch (error) { onFailure(result.route, error); throw error }
+      signal.throwIfAborted()
+      winner = result.route
+      return result
+    }
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', wake)
+    for (const [route, controller] of controllers) if (route !== winner) controller.abort()
+    wake()
+  }
+}
+
+export async function dialPaired({ peer, certificate, lease, relay, signal, onRoute, history = {}, log = () => {} }) {
+  const since = performance.now()
+  const cooling = peer.endpoint && history.retryAt > Date.now()
+  let reason = cooling ? 'cooldown' : undefined
+  function recordFrpFailure(code) {
+    reason = code
+    history.failures = (history.failures || 0) + 1
+    if (history.failures >= 2) history.retryAt = Date.now() + 30000
+  }
+  const prefer = peer.endpoint && !cooling ? 'frp' : 'hub'
+  const standby = peer.endpoint ? (cooling ? 'frp' : 'hub') : null
+  const result = await selectCarrier({ prefer, standby, signal, headStart: cooling ? 1200 : 350,
+    async prepare(route, pathSignal) {
+      const fields = { route, leaseId: lease.lease_id }
+      log('route.start', fields)
+      let raw, timer
+      try {
+        if (route === 'frp') {
+          const address = new URL('tcp://' + peer.endpoint)
+          raw = connect({ host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port), signal: pathSignal })
+          raw.on('error', () => {})
+          timer = setTimeout(() => raw.destroy(relayError('frp_timeout')), 2500)
+          await once(raw, 'connect', { signal: pathSignal })
+        } else raw = await relay(pathSignal)
+        const cancelled = addAbortListener(pathSignal, () => raw.destroy())
+        raw.once('close', () => cancelled[Symbol.dispose]())
+        pathSignal.throwIfAborted()
+        return await relayClientTls(raw, peer.fingerprint, certificate)
+      } catch (error) { raw?.destroy(); throw error }
+      finally { clearTimeout(timer) }
+    },
+    async admit(socket) {
       socket.write(Buffer.concat([Buffer.from(lease.lease_id, 'ascii'), binding(lease)]))
       if ((await readBytes(socket, 1))[0] !== ACK) throw relayError('pair_handshake_failed')
-      return socket
-    } catch (err) { socket?.destroy(); raw.destroy(); throw err }
+    },
+    onFailure(route, error) {
+      const failed = failureReason(error)
+      if (route === 'frp') recordFrpFailure(failed)
+      log('route.failed', { leaseId: lease.lease_id, route, reason: failed, elapsed: performance.now() - since })
+    },
+  })
+  if (result.route === 'frp') {
+    history.failures = 0
+    history.retryAt = 0
+    reason = undefined
+  } else if (peer.endpoint && !reason) {
+    recordFrpFailure('frp_slow')
   }
-  if (peer.endpoint) {
-    const address = new URL('tcp://' + peer.endpoint)
-    const raw = connect({ host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port), signal })
-    raw.on('error', () => {})
-    const deadline = setTimeout(() => raw.destroy(relayError('frp_timeout')), 2500)
-    try {
-      await once(raw, 'connect', { signal })
-      const socket = await authenticate(raw)
-      onRoute?.('frp', socket)
-      return socket
-    } catch { raw.destroy(); signal.throwIfAborted() }
-    finally { clearTimeout(deadline) }
-  }
-  const socket = await authenticate(await relay())
-  onRoute?.('hub', socket)
-  return socket
+  const elapsed = Math.round(performance.now() - since)
+  Object.assign(history, { lastRoute: result.route, elapsed, reason })
+  log('route.selected', { leaseId: lease.lease_id, route: result.route, elapsed, reason, failures: history.failures })
+  onRoute?.(result.route, result.socket)
+  return result.socket
 }

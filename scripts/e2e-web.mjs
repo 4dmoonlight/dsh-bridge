@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -119,18 +119,19 @@ async function startGoogleHub() {
         throw new Error('Unexpected issuer request');
     }
   }
+  const logs = [];
   const dataDir = join(temp, 'hub');
   const db = openDatabase({ dataDir });
   const fixtureTarget = portalMode ? db.web.signInGoogle({ deviceId: null, subject: 'bridge-test-user', deviceName: 'target' }) : null;
   const app = await createHubApp({
     dataDir, db, portal: portalMode ? { origin: portalOrigin, dataDomain: 'views.example.test', dataPort: portalDataPort } : undefined,
-    instanceToken: INSTANCE_TOKEN, logger: { info() {}, error() {} },
+    instanceToken: INSTANCE_TOKEN, logger: { info(line) { if (typeof line === 'string' && line.startsWith('{')) logs.push(JSON.parse(line)); }, error() {} },
     google: {
       clientId, clientSecret, redirectUri, allowedEmails: [email], fetch: fakeGoogle,
     },
   });
   await app.listen(Number(new URL(origin).port), '127.0.0.1');
-  return { url: origin, fixtureTarget, stop: () => app.close(), authorize(state, subject = 'bridge-test-user') {
+  return { url: origin, fixtureTarget, logs, stop: () => app.close(), authorize(state, subject = 'bridge-test-user') {
     const code = randomBytes(16).toString('base64url');
     codes.set(code, { state, subject });
     return redirectUri + '?code=' + code + '&state=' + state.get('state');
@@ -494,13 +495,14 @@ try {
   const target = { device_id: peer.device_id };
   assert.equal((await api(a, aCookie, '/open', target)).status, 403, 'Google login alone cannot open a peer');
   const frp = frpMode && await startFrp(b.frpLocalPort);
-  if (frp) ok(await api(b, bCookie, '/pair/frp', { endpoint: frp.endpoint }));
   const cardA = ok(await api(a, aCookie, '/pair/card', {})).card;
   const cardB = ok(await api(b, bCookie, '/pair/card', {})).card;
   const viewer = ok(await api(b, bCookie, '/status')).devices.find(device => device.device_name === 'viewer');
   ok(await api(a, aCookie, '/pair/peer', { ...target, card: cardB }));
   ok(await api(b, bCookie, '/pair/peer', { device_id: viewer.device_id, card: cardA }));
   await waitForPeer(b, bCookie, value => value.control_ready === true);
+  // Change the address after importing cards. Only a fresh, pinned signature can enable FRP.
+  if (frp) ok(await api(b, bCookie, '/pair/frp', { endpoint: frp.endpoint }));
   // Reuse the paired profile and open it remotely before anyone visits the target UI.
   b = await b.restart();
   await waitForPeer(a, aCookie, value => value.devices[0]?.web_enabled === true);
@@ -561,6 +563,13 @@ try {
       if (!recovered) await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(recovered, 'same view must recover via mutually authenticated Hub after FRP disconnects');
+  }
+  const { diagnostics } = ok(await api(a, aCookie, '/status')).devices.find(d => d.device_id === target.device_id);
+  assert.match(diagnostics.connection_id, /^[a-f0-9]{24}$/);
+  assert.ok(hub.logs.some(row => row.connection_id === diagnostics.connection_id && row.event === 'lease.open'));
+  for (const [name, event] of [['viewer', 'route.selected'], ['target', 'carrier.accept']]) {
+    const lines = await readFile(join(temp, name, '.dsh', 'cross-device', 'connections.jsonl'), 'utf8');
+    assert.ok(lines.trim().split('\n').map(JSON.parse).some(row => row.event === event && row.connection_id === diagnostics.connection_id));
   }
   const active = await openMux(view, browserCookie);
   assert.equal(active.status, 101, 'expected the original DSH WebSocket over relay');

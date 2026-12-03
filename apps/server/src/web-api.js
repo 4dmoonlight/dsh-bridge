@@ -6,7 +6,7 @@ const CLAIM_FAILURE_LIMIT = 12;
 const CLAIM_WINDOW_MS = 60_000;
 const WEB_BODY_LIMIT = 8 * 1024;
 
-export function createWebApi({ db, instanceToken, bodyLimit = WEB_BODY_LIMIT }) {
+export function createWebApi({ db, instanceToken, stateHistory, bodyLimit = WEB_BODY_LIMIT }) {
   // One failure window for the entire hub, not per identity or source IP.
   // This is independent of the legacy sync pairing quota.
   let failedClaims = [];
@@ -62,6 +62,7 @@ export function createWebApi({ db, instanceToken, bodyLimit = WEB_BODY_LIMIT }) 
       const deviceId = requireWeb(token);
       const body = await bodyOf(req);
       db.publishPresence(deviceId, requiredString(body, 'device_name'), webOrigin(body.web_url));
+      stateHistory?.touch(db.findGoogleSubject(deviceId), deviceId);
       sendJson(res, 200, { ok: true });
     }],
     ['GET /devices', (req, res, token) => {

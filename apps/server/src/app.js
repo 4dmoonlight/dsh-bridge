@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { Store } from './store.js';
+import { StateHistory } from './state-history.js';
 import { EventHub } from './events.js';
 import { HubHub } from './hub.js';
 import { summaryOf } from './model.js';
@@ -47,9 +48,10 @@ export async function createHubApp(options) {
     pingIntervalMs: options.wsPingIntervalMs,
     pongTimeoutMs: options.wsPongTimeoutMs,
   });
-  const api = createApiV1({ db, ws, instanceToken: options.instanceToken, bodyLimit });
-  const handleWeb = createWebApi({ db: db.web, instanceToken: options.instanceToken, bodyLimit });
-  const relay = new WebRelay({ ...options.relay, db: db.web, bodyLimit });
+  const stateHistory = new StateHistory();
+  const api = createApiV1({ db, ws, stateHistory, instanceToken: options.instanceToken, bodyLimit });
+  const handleWeb = createWebApi({ stateHistory, db: db.web, instanceToken: options.instanceToken, bodyLimit });
+  const relay = new WebRelay({ stateHistory, logger, ...options.relay, db: db.web, bodyLimit });
   const portal = createWebPortal({ options: options.portal, relay });
   const handleGoogle = createGoogleOAuth({ google: options.google, db: db.web, bodyLimit, portal });
   if (portal && !handleGoogle.portalReady) throw Error('Web portal requires Google with a matching HTTPS callback');
