@@ -186,6 +186,58 @@ healthy Hub and retry the public probes without restarting it again.
 This is not a database rollback. Promote only backward-compatible database
 migrations, or plan a separate tested backup and restore before publishing.
 
+## Mobile plugin FRP
+
+On a release-managed Linux Hub, an optional systemd service accepts the
+AI-HUB mobile plugin's frpc connection. The Mac opens an outbound TLS
+connection. The phone connects to one TCP port on the server and pairs with
+the mobile plugin. The existing Bridge relay continues serving its clients.
+
+1. From a reviewed checkout of the published Hub tag, install the companion
+   once. Supply a DNS name resolving directly to the server or its public IPv4.
+
+   ```bash
+   sudo bash scripts/install-mobile-frps.sh frp.example.com
+   ```
+
+2. Allow inbound TCP 7000 from the Mac’s public IPv4 (/32), and TCP 6000
+   from the phone’s network in both the cloud and host firewalls. Roaming
+   phones may need a public IPv4 rule for 6000. Update the 7000 source rule
+   when the Mac's public IPv4 changes. Enable pairing by code in the plugin.
+
+3. On the Mac, copy the client config, token and public TLS certificate from
+   the server over your SSH connection. Use your own SSH host in this example.
+
+   ```bash
+   set -o pipefail
+   umask 077
+   mkdir -p ~/.config/dsh-bridge-frp
+   ssh my-hub 'sudo -n tar -C /etc/dsh-bridge-frp -cf - frpc.toml token frps.crt' |
+     tar -xf - -C ~/.config/dsh-bridge-frp
+   ```
+
+4. In the mobile plugin's network settings, import the contents of
+   `~/.config/dsh-bridge-frp/frpc.toml` and save. The plugin aligns
+   `localPort` with its dedicated ingress listener. It advertises
+   `frp.example.com:6000` for TCP direct access. Scan the plugin's pairing
+   code from the phone and check the connection over mobile data.
+
+On the server, check `systemctl status dsh-bridge-frps`. Port 7000 listens
+when frps is ready. Port 6000 starts listening after a client registers its
+proxy. The plugin validates the server certificate using the copied cert.
+Keep the token private. Renew the two-year self-signed certificate and copy
+the new public cert to the Mac before it expires.
+
+After one-time setup, each release carries the version and upstream SHA-256
+digests in `apps/server/package.json`. When the Hub switches tags, systemd
+restarts the companion under a separate service identity. It downloads a
+missing distribution over HTTPS, checks its digest, and runs the binary.
+Rollback selects the previous tag’s pin. A tag without a mobile FRP pin
+leaves the companion stopped. Hub activation probes cover the Hub endpoints.
+Verify the mobile route separately. Disable the companion with
+`sudo systemctl disable --now dsh-bridge-frps.service` and remove its two
+firewall rules when retiring it.
+
 ## Uninstall
 
 ```
