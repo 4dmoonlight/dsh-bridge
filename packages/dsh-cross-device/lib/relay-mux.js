@@ -79,9 +79,31 @@ export function createMuxClient(dial) {
     }
     signal.throwIfAborted()
     lifetime.signal.throwIfAborted()
-    const stream = session.request({ ':method': 'CONNECT', ':authority': 'dsh' }, { endStream: false })
-    const abort = () => stream.destroy()
+    // Register cancellation before the stream can emit anything: a signal
+    // aborted while `request()` was still starting must still reset this
+    // stream only, never the shared session (Node 22 drops late listeners).
+    let stream
+    let aborted = false
+    // Closing the stream locally is not enough: Node 22 never sends RST_STREAM
+    // for a plain destroy(), so the peer keeps the request open. Cancel first.
+    const cancel = () => {
+      if (!stream) return
+      try { stream.close(constants.NGHTTP2_CANCEL) } catch {}
+      stream.destroy()
+    }
+    const abort = () => {
+      aborted = true
+      cancel()
+    }
+    if (signal.aborted) throw signal.reason ?? new Error('aborted')
     signal.addEventListener('abort', abort, { once: true })
+    try {
+      stream = session.request({ ':method': 'CONNECT', ':authority': 'dsh' }, { endStream: false })
+    } catch (error) {
+      signal.removeEventListener('abort', abort)
+      throw error
+    }
+    if (aborted) cancel()
     stream.once('close', () => signal.removeEventListener('abort', abort))
     stream.on('error', () => {})
     // CONNECT and the first request bytes can travel together. Both peers

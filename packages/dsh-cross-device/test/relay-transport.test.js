@@ -40,6 +40,34 @@ test('a different target TLS certificate fails closed before application traffic
   await result
 })
 
+// A cancelled request must reset its stream on both ends. Destroying only the
+// local stream left the peer's request open on Node 22, where a plain
+// destroy() never sends RST_STREAM.
+test('cancelling a multiplexed request closes the peer-side stream', { timeout: 5000 }, async t => {
+  const { viewer, host } = link()
+  const certificate = await createRelayCertificate()
+  const client = createMuxClient(async () => relayClientTls(viewer, certificate.fingerprint))
+  t.after(() => client.close())
+  const controller = new AbortController()
+  const opening = client.open(controller.signal)
+  const server = await relayServerTls(host, certificate)
+  let admitted
+  acceptMux(server, stream => {
+    admitted = stream
+    // Answer with more than the window and never drain it here: the client
+    // cancels while the peer still has data queued for this request.
+    stream.end(Buffer.alloc(1024 * 1024, 0xfb))
+  })
+  const stream = await opening
+  await once(stream, 'response')
+  // The peer must learn the request was cancelled. Destroying only the local
+  // stream left this promise pending forever on 22.x, leaking the request.
+  const closed = once(admitted, 'close')
+  controller.abort()
+  await closed
+  assert.equal(admitted.destroyed, true)
+})
+
 test('multiplexed requests share one pinned connection and isolate backpressure and cancellation', { timeout: 5000 }, async t => {
   const { viewer, host } = link()
   const certificate = await createRelayCertificate()
