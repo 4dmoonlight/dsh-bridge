@@ -200,10 +200,12 @@ the mobile plugin. The existing Bridge relay continues serving its clients.
    sudo bash scripts/install-mobile-frps.sh frp.example.com
    ```
 
-2. Allow inbound TCP 7000 from the Mac’s public IPv4 (/32), and TCP 6000
-   from the phone’s network in both the cloud and host firewalls. Roaming
-   phones may need a public IPv4 rule for 6000. Update the 7000 source rule
-   when the Mac's public IPv4 changes. Enable pairing by code in the plugin.
+2. For a Mac and phone that switch networks, allow inbound TCP 7000 and 6000
+   from any IPv4 source (`0.0.0.0/0`) in the cloud and host firewalls.
+   The Mac authenticates to frps on 7000 with its token and verifies the
+   server certificate. Enable pairing by code in the plugin for phones using
+   6000. If the Mac always uses a known public IPv4, you can optionally
+   restrict 7000 to that address (`/32`).
 
 3. On the Mac, copy the client config, token and public TLS certificate from
    the server over your SSH connection. Use your own SSH host in this example.
