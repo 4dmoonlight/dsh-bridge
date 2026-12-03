@@ -1,3 +1,4 @@
+import { createMuxClient } from './relay-mux.js';
 import { createHash, timingSafeEqual, X509Certificate } from 'node:crypto';
 import http from 'node:http';
 import { Duplex, Transform } from 'node:stream';
@@ -189,7 +190,7 @@ function targetRequest(peer, method, path, headers) {
 }
 
 /** One portal lease. Caller owns browser/owner authentication and calls close on revocation. */
-export function createPortalProxy({ authority, externalOrigin, grant, fingerprint, connectStream }) {
+export function createPortalProxy({ authority, externalOrigin, grant, fingerprint, connectStream, mux = false }) {
   const host = externalAuthority(externalOrigin);
   if (typeof authority !== 'string' || authority.length !== 57 || !/^[a-f0-9]{32}\.dsh-relay\.localhost:3080$/.test(authority) ||
       !host || typeof grant !== 'string' || grant.length !== 43 || !SECRET.test(grant) ||
@@ -197,6 +198,12 @@ export function createPortalProxy({ authority, externalOrigin, grant, fingerprin
       typeof connectStream !== 'function') throw new TypeError('Invalid portal target configuration');
   const internalOrigin = 'http://' + authority;
   const pin = Buffer.from(fingerprint, 'hex');
+  const tunnel = mux ? createMuxClient(async lifetime => {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(CONNECT_MS)]);
+    const raw = await connectStream(lifetime);
+    try { return await pinTls(raw, pin, signal); }
+    catch (error) { raw.destroy(); throw error; }
+  }) : null;
   const operations = new Set();
   const waiters = [];
   let streams = 0;
@@ -251,7 +258,7 @@ export function createPortalProxy({ authority, externalOrigin, grant, fingerprin
       const release = await reserve(signal);
       const opening = Promise.resolve().then(() => {
         signal.throwIfAborted();
-        return connectStream(signal);
+        return tunnel ? tunnel.open(signal) : connectStream(signal);
       }).then(raw => {
         if (!(raw instanceof Duplex) || raw.destroyed) {
           release();
@@ -272,7 +279,7 @@ export function createPortalProxy({ authority, externalOrigin, grant, fingerprin
       const raw = await aborted(opening, signal);
       signal.throwIfAborted();
       if (raw.destroyed) throw failure();
-      return await pinTls(raw, pin, signal);
+      return tunnel ? raw : await pinTls(raw, pin, signal);
     } finally { clearTimeout(timer); }
   }
 
@@ -486,6 +493,7 @@ export function createPortalProxy({ authority, externalOrigin, grant, fingerprin
     closed = true;
     grant = cookie = undefined;
     clearTimeout(expiryTimer);
+    tunnel?.close();
     for (const op of operations) op.stop(503);
   }
 

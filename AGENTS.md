@@ -111,3 +111,17 @@ bash scripts/e2e.sh                        # needs node + swift + zstd
   host poll, do not add a server→Mac connection.
 - Update `docs/` in the same commit as behaviour; `README.md` and `README.en.md`
   must stay in sync.
+
+## Public GitHub hygiene
+
+Treat all tracked content, commit metadata, CI logs, and release artifacts as
+public. Never commit credentials, private keys, real session content or logs,
+personal information, or non-public deployment details. Use synthetic fixtures
+and example values. Keep secrets and deployment-specific configuration outside
+the repository or in the deployment environment.
+
+Before committing or pushing, inspect the full staged diff and file list,
+including tests, docs, and generated output. Check any material that will ship
+in a release separately. If unsure whether something is public, leave it out
+and ask. Do this before committing: deleting a file in a later commit does not
+remove it from Git history.

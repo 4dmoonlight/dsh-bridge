@@ -1,5 +1,7 @@
 import { closePayload, encodeFrame, OPCODE, parseFrame } from './ws.js';
 
+import { BINARY_CHUNK, MAX_BUFFER } from './relay-mux.js';
+
 export const MAX_CHUNK_BYTES = 32 * 1024;
 // Allow ordinary native Web assets to complete over fast local links without
 // changing the sustained allowance or the bounded per-stream buffering.
@@ -60,7 +62,8 @@ export class RelaySocket {
     if (!this.bytes.take(chunk.length)) return this.close(1008, 'rate_limited');
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
     while (!this.closed) {
-      const limit = this.role === 'viewer' || this.role === 'join' ? MAX_MESSAGE_BYTES : MAX_AUTH_BYTES;
+      const dataSocket = this.role === 'viewer' || this.role === 'join';
+      const limit = dataSocket ? (this.mux ? BINARY_CHUNK : MAX_MESSAGE_BYTES) : MAX_AUTH_BYTES;
       let parsed;
       try {
         parsed = parseFrame(this.buffer, { maxPayloadBytes: limit });
@@ -76,11 +79,16 @@ export class RelaySocket {
 
   #frame({ fin, opcode, payload }, limit) {
     switch (opcode) {
-      case OPCODE.text:
+      case OPCODE.binary:
+      case OPCODE.text: {
+        const binary = opcode === OPCODE.binary;
+        if (binary && !(this.mux && this.stream?.join)) return this.close(1003, 'text_required');
+        if (!binary && this.mux && this.stream?.join) return this.close(1003, 'binary_required');
         if (this.fragments) return this.close(1002, 'invalid_fragment');
-        if (fin) return this.#message(payload);
-        this.fragments = { size: payload.length, chunks: [payload] };
+        if (fin) return this.#message(payload, binary);
+        this.fragments = { binary, size: payload.length, chunks: [payload] };
         return;
+      }
       case OPCODE.continuation: {
         const fragments = this.fragments;
         if (!fragments) return this.close(1002, 'invalid_fragment');
@@ -91,10 +99,8 @@ export class RelaySocket {
         fragments.chunks.push(payload);
         if (!fin) return;
         this.fragments = null;
-        return this.#message(Buffer.concat(fragments.chunks, fragments.size));
+        return this.#message(Buffer.concat(fragments.chunks, fragments.size), fragments.binary);
       }
-      case OPCODE.binary:
-        return this.close(1003, 'text_required');
       case OPCODE.ping:
         if (!this.#write(encodeFrame(OPCODE.pong, payload))) this.close(1008, 'backpressure');
         return;
@@ -106,10 +112,10 @@ export class RelaySocket {
     }
   }
 
-  #message(payload) {
+  #message(payload, binary) {
     let message;
     try {
-      message = JSON.parse(decoder.decode(payload));
+      message = binary ? payload : JSON.parse(decoder.decode(payload));
     } catch {
       return this.close(1007, 'invalid_json');
     }
@@ -123,7 +129,7 @@ export class RelaySocket {
 
   #write(frame) {
     if (this.closed || !this.socket.writable || this.socket.destroyed ||
-        this.socket.writableLength + frame.length > MAX_QUEUED_BYTES) return false;
+        this.socket.writableLength + frame.length > (this.mux ? MAX_BUFFER : MAX_QUEUED_BYTES)) return false;
     try {
       this.socket.write(frame);
       return true;
@@ -133,7 +139,8 @@ export class RelaySocket {
   }
 
   send(value) {
-    return this.#write(encodeFrame(OPCODE.text, JSON.stringify(value)));
+    return Buffer.isBuffer(value) ? this.#write(encodeFrame(OPCODE.binary, value)) :
+      this.#write(encodeFrame(OPCODE.text, JSON.stringify(value)));
   }
 
   ping() {

@@ -46,7 +46,12 @@ while IFS= read -r -d '' entry; do
   [[ $name == *.js ]] || continue
   [[ $name =~ ^[A-Za-z0-9._-]+\.js$ ]] || fail 'invalid server source filename'
   path=apps/server/src/$name
-  copy_blob "${entry%%$'\t'*}" "$path"
+  if [[ $name == relay-mux.js ]]; then
+    # Standalone releases share the plugin's canonical wire implementation.
+    copy_blob "$(git ls-tree "$commit" -- packages/dsh-cross-device/lib/relay-mux.js | cut -f1)" "$path"
+  else
+    copy_blob "${entry%%$'\t'*}" "$path"
+  fi
   members+=("$path")
 done < "$tmp/tree"
 [[ -f $stage/apps/server/src/index.js ]] || fail 'missing apps/server/src/index.js'

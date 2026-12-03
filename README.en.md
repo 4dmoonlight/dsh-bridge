@@ -72,6 +72,8 @@ An optional Hub portal lets a phone or another computer connect with Google
 using only a browser. The target must opt in separately, and the server can
 read DSH traffic in this mode. See [browser-only access](docs/WEB-ACCESS.md#browser-only-entry-optional).
 
+A remote Web view can load resources concurrently over one TLS tunnel. Upgrade the Hub and target plugin for the browser portal. Plugin-to-plugin access also uses the updated viewer plugin. [Benchmark instructions](docs/WEB-ACCESS.md#measuring-the-web-tunnel).
+
 ## Commands
 
 | Command | Purpose |

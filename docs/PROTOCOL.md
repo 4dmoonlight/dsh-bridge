@@ -211,7 +211,26 @@ plus the temporary loopback port. A lease is bound to the current target
 control socket and to the requesting Web device. It is memory-only and expires or is revoked when the control
 socket closes. The control socket receives only routing information, not the
 entry grant. Browser traffic is carried by a separate TLS session across the
-two data socket legs, using bounded base64 chunks and flow-control acknowledgments.
+two data socket legs. A legacy connection carries one application stream with bounded
+base64 chunks and individual acknowledgments.
+
+A host can add `mux: true` to its registration. A supporting Hub includes
+`mux: true` in the lease result when the host supports it. A viewer opts in
+with the same field on its first frame. The Hub passes it on `incoming` and
+requires a matching `join`. Authentication and rendezvous use the existing JSON
+messages. After `connected`, both legs carry binary WebSocket messages containing
+up to 64 KiB of TLS bytes. The Hub admits one multiplexed carrier per lease and
+keeps its existing binding, expiry, rate and revocation checks.
+
+Inside the pinned TLS connection, each HTTP request or native WebSocket connection
+can use an independent HTTP/2 CONNECT stream to the fixed authority `dsh`.
+The host feeds these bytes to the existing lease-bound HTTP/1 parser. Each
+direction starts with a 256 KiB stream window and a 1 MiB connection window.
+HTTP/2 replenishes credit as data is consumed. A reset cancels one stream.
+Loss of the carrier ends all its streams. A subsequent request can reconnect
+within the lease. In-flight operations are never replayed by the tunnel.
+A legacy viewer can still request a single stream. A new host retries legacy
+registration only when an older Hub explicitly rejects its registration shape.
 
 ## Optional browser portal (additive)
 

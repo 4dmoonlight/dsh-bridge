@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { Duplex, PassThrough } from 'node:stream'
+import { buffer as readBytes } from 'node:stream/consumers'
+import { acceptMux, createMuxClient } from '../lib/relay-mux.js'
 import { test } from 'node:test'
 import { createRelayCertificate, relayClientTls, relayServerTls } from '../lib/relay-transport.js'
 
@@ -36,4 +38,41 @@ test('a different target TLS certificate fails closed before application traffic
   const result = relayServerTls(host, certificate).then(socket => { socket.destroy() }, () => {})
   await assert.rejects(relayClientTls(viewer, '0'.repeat(64)), { message: 'relay_bad_certificate' })
   await result
+})
+
+test('multiplexed requests share one pinned connection and isolate backpressure and cancellation', { timeout: 5000 }, async t => {
+  const { viewer, host } = link()
+  const certificate = await createRelayCertificate()
+  let dials = 0
+  const client = createMuxClient(async () => { dials++; return relayClientTls(viewer, certificate.fingerprint) })
+  t.after(() => client.close())
+  const first = new AbortController()
+  const healthy = new AbortController()
+  const opens = Promise.all([client.open(first.signal), client.open(healthy.signal)])
+  const server = await relayServerTls(host, certificate)
+  let count = 0
+  const body = Buffer.alloc(1024 * 1024, 0xfb)
+  let blocked
+  acceptMux(server, stream => {
+    if (++count === 1) {
+      blocked = stream
+      stream.end(body)
+    } else stream.pipe(stream)
+  })
+  const [paused, other] = await opens
+  const echoed = readBytes(other)
+  other.end(body)
+  assert.deepEqual(await echoed, body)
+  assert.equal(paused.readableEnded, false)
+  assert.ok(paused.readableLength < body.length)
+  const reset = once(blocked, 'close')
+  first.abort()
+  await reset
+  const last = await client.open(healthy.signal)
+  const read = readBytes(last)
+  last.end('still usable')
+  assert.equal((await read).toString(), 'still usable')
+  assert.equal(dials, 1)
+  client.close()
+  await assert.rejects(client.open(healthy.signal))
 })

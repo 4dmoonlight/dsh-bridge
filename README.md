@@ -53,6 +53,8 @@ cd dsh-bridge
 
 Hub 还可选配独立网页入口：手机或没有 DSH 插件的电脑也能通过 Google 账号选设备。目标机需另外开启服务器网页访问；该模式下服务器可以读取 DSH 网页内容。见 [浏览器入口说明](docs/WEB-ACCESS.md#browser-only-entry-optional)。
 
+远端 Web 的同一次访问可在一条 TLS 隧道内并行加载页面资源。升级 Hub 和目标机插件即可在独立网页入口启用；从另一台电脑的插件打开时，也需升级查看端插件。[测速方法](docs/WEB-ACCESS.md#measuring-the-web-tunnel)。
+
 ## 命令
 
 | 命令 | 作用 |

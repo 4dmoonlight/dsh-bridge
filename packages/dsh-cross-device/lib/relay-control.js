@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { setMaxListeners } from 'node:events'
 import { createServer } from 'node:net'
 import { connectRelayStream, createRelayCertificate, registerRelayHost, relayClientTls, relayError, relayServerTls } from './relay-transport.js'
+import { acceptMux, createMuxClient } from './relay-mux.js'
 import { createRelayTarget } from './relay-target.js'
 
 const ID = /^[A-Za-z0-9_-]{20,100}$/
@@ -56,11 +57,18 @@ export function createRelayController(ctx) {
     let raw, socket
     try {
       raw = await connectRelayStream(current.identity.hub, {
-        type: 'join', token: current.identity.token, connection_id: frame.connection_id,
+        type: 'join', token: current.identity.token, connection_id: frame.connection_id, ...(frame.mux === true && { mux: true }),
       }, abort.signal)
       socket = await relayServerTls(raw, certificate)
       if (control !== current || abort.signal.aborted || !current.target) throw relayError('relay_closed')
-      current.target.accept(frame, socket)
+      if (frame.mux === true) {
+        acceptMux(socket, stream => {
+          if (control !== current || abort.signal.aborted || current.incoming >= MAX_INCOMING) return stream.destroy()
+          current.incoming++
+          stream.once('close', () => { current.incoming-- })
+          current.target.accept(frame, stream)
+        })
+      } else current.target.accept(frame, socket)
       if (!socket.destroyed) {
         socket.once('close', () => { current.incoming-- })
         return
@@ -162,7 +170,7 @@ export function createRelayController(ctx) {
     const controller = new AbortController()
     setMaxListeners(MAX_CONNECTIONS + 2, controller.signal)
     const sockets = new Set()
-    let lease, timer, idleTimer, destroyed = false
+    let lease, mux, timer, idleTimer, destroyed = false
     function idleCheck() {
       if (destroyed || !lease || sockets.size) return
       clearTimeout(idleTimer)
@@ -190,8 +198,11 @@ export function createRelayController(ctx) {
       void (async () => {
         let raw, secured
         try {
-          raw = await connectRelayStream(identity.hub, { type: 'viewer', token: identity.token, lease_id: lease.lease_id }, session.signal)
-          secured = await relayClientTls(raw, lease.fingerprint)
+          if (mux) secured = await mux.open(session.signal)
+          else {
+            raw = await connectRelayStream(identity.hub, { type: 'viewer', token: identity.token, lease_id: lease.lease_id }, session.signal)
+            secured = await relayClientTls(raw, lease.fingerprint)
+          }
           if (session.signal.aborted) throw relayError('relay_closed')
           secured.once('close', () => source.destroy())
           secured.pipe(source)
@@ -224,6 +235,7 @@ export function createRelayController(ctx) {
       clearTimeout(timer)
       clearTimeout(idleTimer)
       controller.abort()
+      mux?.close()
       for (const listener of [server4, server6]) if (listener.listening) listener.close()
       for (const socket of sockets) socket.destroy()
       return lease ? closeLease({ lease_id: lease.lease_id }).catch(() => {}) : undefined
@@ -250,6 +262,10 @@ export function createRelayController(ctx) {
         throw relayError('invalid_hub_response')
       }
       lease = { ...info, expires_at: Math.min(info.expires_at, Date.now() + MAX_LEASE_MS) }
+      if (lease.mux === true) mux = createMuxClient(async signal => {
+        const raw = await connectRelayStream(identity.hub, { type: 'viewer', token: identity.token, lease_id: lease.lease_id, mux: true }, signal)
+        return relayClientTls(raw, lease.fingerprint)
+      })
       timer = setTimeout(release, Math.max(0, lease.expires_at - Date.now()))
       timer.unref?.()
       idleCheck()

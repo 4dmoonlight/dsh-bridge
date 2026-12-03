@@ -235,7 +235,7 @@ export function createWebPortal({ options, relay }) {
     const expires = Math.min(lease.expires_at, owner.expires);
     const origin = 'https://' + host;
     const view = { owner, host, origin, expires, leaseId: lease.lease_id, ticketHash: sha256(ticket),
-      authority, fingerprint: lease.fingerprint, grant: grant.toString('base64url'), state: 'pending', key: null, proxy: null };
+      authority, fingerprint: lease.fingerprint, mux: lease.mux === true, grant: grant.toString('base64url'), state: 'pending', key: null, proxy: null };
     owner.views.add(view);
     views.set(host, view);
     view.timer = delayed(Math.min(GRANT_MS, expires - Date.now()), () => dropView(view));
@@ -280,7 +280,7 @@ export function createWebPortal({ options, relay }) {
       try {
         if (res.destroyed) throw new Error('Portal closed');
         view.proxy = createPortalProxy({ authority: view.authority, externalOrigin: view.origin, grant: view.grant,
-          fingerprint: view.fingerprint, connectStream: signal => relay.connectPortalStream(view.owner.id, view.leaseId, { signal }) });
+          fingerprint: view.fingerprint, mux: view.mux, connectStream: signal => relay.connectPortalStream(view.owner.id, view.leaseId, { signal, mux: view.mux }) });
         view.grant = null;
         await view.proxy.activate();
         if (stopped || activeView(host) !== view || res.destroyed) throw new Error('Portal closed');

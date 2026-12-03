@@ -1,3 +1,4 @@
+import { MAX_STREAMS } from './relay-mux.js'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
@@ -410,6 +411,10 @@ export function createRelayTarget(ctx) {
         lease.timer = setTimeout(() => forget(lease), expiresAt - now)
         lease.timer.unref()
         leases.set(id, lease)
+      }
+      if (lease.sockets.size >= MAX_STREAMS) {
+        socket.destroy()
+        return false
       }
       bySocket.set(socket, lease)
       lease.sockets.add(socket)

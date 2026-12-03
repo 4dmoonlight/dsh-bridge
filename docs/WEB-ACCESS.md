@@ -62,6 +62,23 @@ expose target sign-in, cross-device controls, or arbitrary custom HTTP routes.
 Use a current browser (Safari 16.4 or later); some native operations require
 [Fetch Metadata headers](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site).
 
+## Measuring the web tunnel
+
+With an updated Hub and plugins, requests in a view share a pinned TLS tunnel.
+Binary frames carry the encrypted bytes and each logical stream has its own
+HTTP/2 flow-control window. Upgrading the Hub and target enables this for the
+browser portal. For plugin-to-plugin access, upgrade the viewer plugin too.
+
+Run `node scripts/bench-web-relay.mjs` for a repeatable portal benchmark.
+It starts an isolated loopback Hub and host, launches a fresh headless Chrome
+profile per sample, and measures first contentful paint of a synthetic page
+with four blocking scripts totaling 480 KiB. It then downloads and uploads a reproducible
+1 MiB binary fixture and verifies the content in both directions.
+The navigation includes lease activation. Google login and device discovery
+precede the measurement. Defaults are three samples and 80 ms of added round-trip
+latency between the target and Hub. Set `CHROME_BIN`, `RTT_MS` or `SAMPLES` to
+change the browser executable or test conditions.
+
 ## Hub setup: enable Google sign-in
 
 Each computer signs in with the same allowlisted account. Upgrade both ends of

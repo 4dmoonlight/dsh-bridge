@@ -1,3 +1,4 @@
+import { binaryCarrier, receiveBinary } from './relay-mux.js';
 import { Duplex } from 'node:stream';
 import { HttpError, randomId, readJson, sendJson } from './util.js';
 import { bearerOf } from './web-api.js';
@@ -161,6 +162,35 @@ function createPortalViewer({ signal, resolve, reject, onMessage, onClose }) {
   return endpoint;
 }
 
+// A virtual viewer for the already-authorized portal. The shared HTTP/2
+// session inside pinned TLS owns the logical streams and their byte windows.
+function binaryPortalViewer({ signal, resolve, reject, onMessage, onClose }) {
+  const endpoint = {
+    role: 'viewer', mux: true,
+    send(frame) {
+      if (raw.destroyed) return false;
+      if (Buffer.isBuffer(frame)) receiveBinary(raw, frame);
+      else if (frame.type === 'connected') resolve(raw);
+      else return false;
+      return !raw.destroyed;
+    },
+    close(_code, reason) { raw.destroy(new HttpError(502, reason)); },
+  };
+  const frames = new RateLimit(512, 1024);
+  const bytes = new RateLimit(RELAY_BYTE_BURST, RELAY_BYTES_PER_SECOND);
+  const raw = binaryCarrier(chunk => {
+    if (!frames.take() || !bytes.take(chunk.length)) throw new HttpError(429, 'rate_limited');
+    onMessage(endpoint, chunk);
+  }, () => {
+    signal?.removeEventListener('abort', abort);
+    reject(raw.errored ?? new HttpError(502, 'relay_closed'));
+    onClose(endpoint);
+  });
+  const abort = () => raw.destroy();
+  signal?.addEventListener('abort', abort, { once: true });
+  return endpoint;
+}
+
 /** In-memory rendezvous: the relay never dials a target or handles plaintext application data. */
 export class WebRelay {
   #portalViewers = new Set();
@@ -249,14 +279,15 @@ export class WebRelay {
     return { closed: true };
   }
 
-  async connectPortalStream(viewerId, leaseId, { signal } = {}) {
+  async connectPortalStream(viewerId, leaseId, { signal, mux = false } = {}) {
     if (this.closed) throw new HttpError(503, 'server_closed');
     const lease = this.#portalLease(viewerId, leaseId);
     if (!lease || !this.#liveLease(lease)) throw new HttpError(404, 'lease_not_found');
     signal?.throwIfAborted();
     if (this.#atSocketCapacity()) throw new HttpError(429, 'rate_limited');
     return new Promise((resolve, reject) => {
-      const viewer = createPortalViewer({
+      const createViewer = mux && lease.host.conn.mux ? binaryPortalViewer : createPortalViewer;
+      const viewer = createViewer({
         signal, resolve, reject,
         onMessage: (endpoint, frame) => this.#streamMessage(endpoint, frame),
         onClose: (endpoint) => {
@@ -313,7 +344,7 @@ export class WebRelay {
     lease.timer = after(this.leaseTtlMs, () => this.#closeLease(lease, 'lease_expired'));
     this.leases.set(lease.id, lease);
     host.leases.add(lease);
-    return { lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt };
+    return { lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt, ...(host.conn.mux && { mux: true }) };
   }
 
   handleUpgrade(req, socket, head) {
@@ -361,12 +392,13 @@ export class WebRelay {
     if (performance.now() >= conn.authDeadline) return conn.close(1008, 'auth_timeout');
     const fields = { host: 'fingerprint', viewer: 'lease_id', join: 'connection_id' };
     const mode = message?.type;
-    const portalAccess = mode === 'host' && message.portal_access === true &&
-      hasKeys(message, 'type', 'token', 'fingerprint', 'portal_access');
-    if (typeof mode !== 'string' || !Object.hasOwn(fields, mode) ||
-        (!portalAccess && !hasKeys(message, 'type', 'token', fields[mode]))) {
+    const portalAccess = mode === 'host' && message.portal_access === true;
+    const mux = message?.mux === true;
+    if (typeof mode !== 'string' || !Object.hasOwn(fields, mode) || !hasKeys(message, 'type', 'token', fields[mode],
+      ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []))) {
       return conn.close(1008, 'invalid_auth');
     }
+    conn.mux = mux;
     let identity;
     try {
       identity = this.#authorize(message.token);
@@ -441,6 +473,9 @@ export class WebRelay {
 
   #startStream(conn, lease) {
     const host = lease.host;
+    if (conn.mux && (!host.conn.mux || [...lease.streams].some(stream => stream.viewer.mux))) {
+      return conn.close(1008, 'mux_unavailable');
+    }
     if (lease.streams.size >= LEASE_STREAM_LIMIT || host.streams >= HOST_STREAM_LIMIT ||
         !lease.starts.take() || !host.starts.take()) return conn.close(1008, 'rate_limited');
     const stream = {
@@ -453,14 +488,14 @@ export class WebRelay {
     host.streams += 1;
     this.pending.set(stream.id, stream);
     if (!host.conn.send({ type: 'incoming', connection_id: stream.id, lease_id: lease.id,
-      authority: lease.authority, grant_hash: lease.grantHash, expires_at: lease.expiresAt })) {
+      authority: lease.authority, ...(conn.mux && { mux: true }), grant_hash: lease.grantHash, expires_at: lease.expiresAt })) {
       host.conn.close(1008, 'backpressure');
     }
   }
 
   #join(conn, identity, id) {
     const stream = validId(id) && this.pending.get(id);
-    if (!stream || identity.device_id !== stream.lease.host.identity.device_id ||
+    if (!stream || Boolean(conn.mux) !== Boolean(stream.viewer.mux) || identity.device_id !== stream.lease.host.identity.device_id ||
         identity.subject_hash !== stream.lease.host.identity.subject_hash) return conn.close(1008, 'connection_not_found');
     if (performance.now() >= stream.deadline) this.#closeStream(stream, 1008, 'join_timeout');
     if (stream.closed || !this.#liveLease(stream.lease)) return conn.close(1008, 'connection_not_found');
@@ -485,6 +520,11 @@ export class WebRelay {
     if (!this.#liveLease(stream.lease)) return;
     const peer = conn.role === 'viewer' ? stream.join : stream.viewer;
     const fail = (reason, code = 1008) => this.#closeStream(stream, code, reason);
+    if (conn.mux) {
+      if (!Buffer.isBuffer(message) || !message.length) return fail('binary_required');
+      if (!peer.send(message)) return fail('backpressure');
+      return;
+    }
     if ((conn.ackTimer && performance.now() >= conn.ackDeadline) ||
         (peer.ackTimer && performance.now() >= peer.ackDeadline)) return fail('ack_timeout');
     if (message?.type === 'data' && hasKeys(message, 'type', 'data')) {

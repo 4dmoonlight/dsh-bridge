@@ -7,6 +7,8 @@ import { Duplex } from 'node:stream'
 import { connect as connectTls, createSecureContext, TLSSocket } from 'node:tls'
 import { promisify } from 'node:util'
 
+import { binaryCarrier, MAX_BUFFER, receiveBinary } from './relay-mux.js'
+
 const ROUTE = '/api/v1/web/relay'
 const CHUNK = 32768
 const TIMEOUT_MS = 12000
@@ -44,10 +46,11 @@ function closeSocket(socket) {
   }
 }
 
-function openRelay(hub, frame, expected, { signal, onFrame, onClose }) {
+function openRelay(hub, frame, expected, { signal, onReady, onFrame, onClose }) {
   if (typeof WebSocket !== 'function') throw relayError('relay_not_supported', 503)
   if (signal?.aborted) return Promise.reject(relayError('relay_closed'))
   const ws = new WebSocket(socketUrl(hub))
+  ws.binaryType = 'arraybuffer'
   return new Promise((resolve, reject) => {
     let established = false
     let done = false
@@ -73,16 +76,22 @@ function openRelay(hub, frame, expected, { signal, onFrame, onClose }) {
     }, { once: true })
     ws.addEventListener('close', event => {
       if (event.reason === 'host_replaced') close(relayError('host_replaced', 409))
+      else if (!established && event.reason === 'invalid_auth') close(relayError('invalid_auth'))
       else failed()
     }, { once: true })
     ws.addEventListener('error', failed, { once: true })
     ws.addEventListener('message', event => {
       if (done) return
       try {
+        if (established && event.data instanceof ArrayBuffer && frame.mux && frame.type !== 'host') {
+          onFrame(Buffer.from(event.data), ws)
+          return
+        }
         const value = parseFrame(event.data)
         if (!established) {
           if (value.type !== expected) throw relayError('relay_rejected', 403)
           clearTimeout(timer)
+          onReady?.(ws)
           established = true
           resolve(ws)
         } else onFrame(value, ws)
@@ -91,11 +100,15 @@ function openRelay(hub, frame, expected, { signal, onFrame, onClose }) {
   })
 }
 
-export function registerRelayHost(hub, token, fingerprint, { portalAccess, ...callbacks }) {
+export async function registerRelayHost(hub, token, fingerprint, { portalAccess, ...callbacks }) {
   const frame = { type: 'host', token, fingerprint }
   // An explicit false would break legacy Hubs' exact normal-mode frame shape.
   if (portalAccess === true) frame.portal_access = true
-  return openRelay(hub, frame, 'ready', callbacks)
+  try { return await openRelay(hub, { ...frame, mux: true }, 'ready', callbacks) }
+  catch (error) {
+    if (error.message !== 'invalid_auth') throw error
+    return openRelay(hub, frame, 'ready', callbacks)
+  }
 }
 
 // Wrap one independent WSS stream as a bounded duplex transport for node:tls.
@@ -181,13 +194,24 @@ class RelayStream extends Duplex {
 
 export async function connectRelayStream(hub, frame, signal) {
   let stream
-  const ws = await openRelay(hub, frame, 'connected', {
+  await openRelay(hub, frame, 'connected', {
     signal,
-    onFrame(value) { stream?.receive(value) },
+    onReady(ws) {
+      // The same WS read can contain 'connected' and the first TLS bytes.
+      stream = frame.mux ? binaryCarrier(bytes => {
+        if (ws.readyState !== OPEN || ws.bufferedAmount + bytes.length > MAX_BUFFER) throw relayError('relay_backpressure')
+        ws.send(bytes)
+      }, () => closeSocket(ws)) : new RelayStream(ws)
+    },
+    onFrame(value) {
+      if (frame.mux) {
+        if (!Buffer.isBuffer(value)) throw relayError('relay_protocol_error')
+        receiveBinary(stream, value)
+      } else stream.receive(value)
+    },
     onClose() { stream?.destroy() },
   })
-  if (signal?.aborted) throw relayError('relay_closed')
-  stream = new RelayStream(ws)
+  if (signal?.aborted || stream.destroyed) throw relayError('relay_closed')
   return stream
 }
 

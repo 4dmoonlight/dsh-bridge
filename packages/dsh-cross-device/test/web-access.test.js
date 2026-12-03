@@ -199,7 +199,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   const normal = await bridge.sent('host')
   const { fingerprint, ...initial } = normal.frame
   assert.match(fingerprint, /^[a-f0-9]{64}$/)
-  assert.deepEqual(initial, { type: 'host', token })
+  assert.deepEqual(initial, { type: 'host', token, mux: true })
   await assertStatus(bridge, true, false)
 
   const original = await enter(bridge, normal, 0, viewer)
@@ -207,7 +207,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.equal(normal.socket.readyState, 3)
   assert.equal(original.join.socket.readyState, 3)
   const portal = await bridge.sent('host', 1)
-  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true })
+  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true, mux: true })
   const active = await enter(bridge, portal, 1, viewer)
   portal.socket.receive(incoming('P'.repeat(32)))
   const pending = await bridge.sent('join', 2)
@@ -227,7 +227,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.equal(active.join.socket.readyState, 3)
   assert.equal(pending.socket.readyState, 3)
   const reset = await bridge.sent('host', 2)
-  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint })
+  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint, mux: true })
   finishStatus({ control_ready: true, devices: [] })
   const lateStatus = (await delayed).body
   assert.equal(lateStatus.portal_access_enabled, false, 'slow status reflects current local consent')
@@ -258,4 +258,20 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.equal(beforeRestart.socket.readyState, 3)
   await assertStatus(bridge, false, false)
   assert.equal(errorCode(await bridge.call('portal-control', enable)), 'remote_control_required')
+})
+
+test('first ciphertext arriving with the connected notification survives rendezvous', async t => {
+  const bridge = fixture(t)
+  const bytes = Buffer.from([0x16, 3, 1, 0xff])
+  for (const [ordinal, mux] of [false, true].entries()) {
+    const abort = new AbortController()
+    const pending = connectRelayStream(hub, { type: 'viewer', token, lease_id: leaseId, ...(mux && { mux }) }, abort.signal)
+    const { socket } = await bridge.sent('viewer', ordinal)
+    socket.receive({ type: 'connected' })
+    if (mux) socket.dispatchEvent(Object.assign(new Event('message'), { data: Uint8Array.from(bytes).buffer }))
+    else socket.receive({ type: 'data', data: bytes.toString('base64') })
+    const stream = await pending
+    assert.deepEqual(stream.read(), bytes)
+    abort.abort()
+  }
 })

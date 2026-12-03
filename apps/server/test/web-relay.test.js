@@ -384,3 +384,37 @@ test('relay quotas bound leases and pending streams and release capacity when so
   await closeFrame(first[1].viewer, 1001, 'viewer_closed');
   await open(hub);
 });
+
+test('mux lease pairs matching binary carriers and still accepts a legacy viewer', async (t) => {
+  const hub = await fixture(t);
+  const host = await ws(hub);
+  send(host, { type: 'host', token: hub.target.token, fingerprint: FINGERPRINT, mux: true });
+  await host.nextJson();
+  const { json: lease } = await requestOpen(hub, hub.owner, hub.target);
+  assert.equal(lease.mux, true);
+  const viewer = await ws(hub);
+  const hello = { type: 'viewer', lease_id: lease.lease_id, token: hub.owner.token, mux: true };
+  send(viewer, hello);
+  const incoming = await host.nextJson();
+  assert.equal(incoming.mux, true);
+  const duplicate = await ws(hub);
+  send(duplicate, hello);
+  await closeFrame(duplicate, 1008, 'mux_unavailable');
+  await closeFrame(await join(hub, incoming.connection_id), 1008, 'connection_not_found');
+  const target = await ws(hub);
+  send(target, { type: 'join', connection_id: incoming.connection_id, token: hub.target.token, mux: true });
+  assert.equal((await viewer.nextJson()).type, 'connected');
+  assert.equal((await target.nextJson()).type, 'connected');
+  const chunks = [randomBytes(65536), randomBytes(13)];
+  for (const chunk of chunks) viewer.socket.write(encodeClientFrame(2, chunk));
+  for (const chunk of chunks) {
+    const frame = await target.nextFrame();
+    assert.equal(frame.opcode, 2);
+    assert.deepEqual(frame.payload, chunk);
+  }
+  const old = await connectStream(hub, host, lease);
+  send(viewer, { type: 'ack' });
+  await closeFrame(viewer, 1003, 'binary_required');
+  send(old.viewer, { type: 'data', data: 'YQ==' });
+  assert.deepEqual(await old.target.nextJson(), { type: 'data', data: 'YQ==' });
+});
