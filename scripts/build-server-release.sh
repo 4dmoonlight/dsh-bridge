@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C TZ=UTC
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
-[[ $# == 3 ]] || fail 'usage: build-server-release.sh hub-vX.Y.Z <commit-sha> <out-dir>'
+[[ $# == 3 || $# == 4 ]] || fail 'usage: build-server-release.sh hub-vX.Y.Z <commit-sha> <out-dir> [owner/repo with mobile assets in out-dir]'
 tag=$1
 commit=$2
 out_dir=$3
@@ -37,6 +37,26 @@ copy_blob() {
 
 package=apps/server/package.json
 copy_blob "$(git ls-tree "$commit" -- "$package" | cut -f1)" "$package"
+if [[ $# == 4 ]]; then
+  source_commit=$(git rev-parse "$commit:vendor/dsh-mobile-server")
+  python3 - "$stage/$package" "$out_dir" "$4" "$tag" "$source_commit" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+
+package, assets, repo, tag, source = sys.argv[1:]
+if not re.fullmatch(r'[\w-]+/[\w.-]+', repo, re.ASCII) or repo.split('/')[1] in {'.', '..'}:
+    sys.exit('invalid GitHub repository')
+content = json.loads(Path(package).read_text())
+digests = {}
+for arch in ('x86_64', 'aarch64'):
+    asset = Path(assets, f'dsh-mobile-relay-linux-{arch}.tar.gz')
+    if not 0 < asset.stat().st_size <= 64 * 1024 * 1024:
+        sys.exit('invalid mobile relay asset size')
+    digests[arch] = hashlib.sha256(asset.read_bytes()).hexdigest()
+content['mobileRelay'] = {'repository': repo, 'tag': tag, 'sourceCommit': source, 'sha256': digests}
+Path(package).write_text(json.dumps(content, indent=2) + '\n')
+PY
+fi
 printf '{"version":1,"tag":"%s","commit":"%s"}\n' "$tag" "$commit" > "$stage/manifest.json"
 chmod 0644 "$stage/manifest.json"
 members=(manifest.json "$package")

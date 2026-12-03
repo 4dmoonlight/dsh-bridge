@@ -101,6 +101,8 @@ See [installation](docs/INSTALL.md). For the Hub, [optional release-driven deplo
 
 The [AI-HUB mobile plugin](https://github.com/WNLUO/dsh-mobile-plugin) can use an optional [frp connection](docs/DEPLOY.md#mobile-plugin-frp) on the same Hub host. The plugin manages frpc on the Mac. The deployed Hub tag selects the frps version.
 
+The optional [mobile protocol relay](docs/DEPLOY.md#mobile-protocol-relay) is built from the upstream Rust source pinned by the Hub tag. The plugin registers over WSS and phones reach the relay on a dedicated HTTPS hostname.
+
 ## Docs
 
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — `bridge/1`, all endpoints and error codes

@@ -81,6 +81,8 @@ BRIDGE_PORT=8787 BRIDGE_DATA_DIR=~/.dsh-bridge/hub-data \
 
 在 DSH 上使用 [AI-HUB 手机插件](https://github.com/WNLUO/dsh-mobile-plugin) 时，可以在同一台 Hub 服务器启用 [frp 直连](docs/DEPLOY.md#mobile-plugin-frp)。插件管理 Mac 上的 frpc，服务器按已部署的 Hub tag 选择 frps 版本。
 
+也可以部署[手机中转服务](docs/DEPLOY.md#mobile-protocol-relay)。Hub tag 固定上游 Rust 源码，CI 构建 Linux 二进制。插件通过 WSS 注册，手机使用独立 HTTPS 域名访问中转。
+
 ## 一起看
 
 - 协议：[docs/PROTOCOL.md](docs/PROTOCOL.md)（`bridge/1`，全部端点与错误码）

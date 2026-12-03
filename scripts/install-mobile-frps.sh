@@ -58,6 +58,8 @@ for name in token frps.key frps.crt frpc.toml frps.toml; do
 done
 grep -Fxq "serverAddr = \"$1\"" "$conf/frpc.toml" || { echo 'Existing client configuration uses a different server address.' >&2; exit 1; }
 install -d -m 0755 "$lib"
+install -m 0644 "$source_dir/release_companion.py" "$lib/release_companion.py.new"
+mv -fT "$lib/release_companion.py.new" "$lib/release_companion.py"
 install -m 0644 "$source_dir/run-mobile-frps.py" "$lib/run-mobile-frps.py.new"
 mv -fT "$lib/run-mobile-frps.py.new" "$lib/run-mobile-frps.py"
 unit=/etc/systemd/system/dsh-bridge-frps.service

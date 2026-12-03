@@ -186,6 +186,39 @@ healthy Hub and retry the public probes without restarting it again.
 This is not a database rollback. Promote only backward-compatible database
 migrations, or plan a separate tested backup and restore before publishing.
 
+## Mobile protocol relay
+
+The `vendor/dsh-mobile-server` Git submodule pins the upstream mobile relay
+and its wire protocol. To check out the source, run
+`git submodule update --init vendor/dsh-mobile-server`. To sync a new version,
+fetch and check out the reviewed upstream commit inside the submodule, then
+commit the updated submodule pointer in this repository.
+
+Each Hub release tests the protocol and relay, builds static x86_64 and
+aarch64 Linux binaries, and runs upstream's HTTP, WebSocket, streaming and
+mirror tests. Each mobile asset includes the upstream MIT license. The Hub
+package records the upstream commit and SHA-256 for each architecture.
+
+1. On a release-managed Hub, run `sudo bash scripts/install-mobile-relay.sh`
+   from a reviewed checkout. The systemd service listens on `127.0.0.1:8788`
+   and requires a separate host registration secret. It downloads the binary
+   for the selected tag, verifies its digest, and follows Hub tag changes and
+   rollbacks. Tags that predate the relay leave it stopped. The service uses
+   forwarding mode with the management console, offline mirror cache, blob
+   storage and independent self-updates disabled.
+2. Route a dedicated HTTPS hostname through a TLS reverse proxy or Cloudflare
+   Tunnel to `http://127.0.0.1:8788`. Forward WebSocket upgrades on `/tunnel`
+   and retain the existing Hub and FRP routes.
+3. In the desktop mobile plugin, set the relay URL to this HTTPS origin and
+   the registration secret to the value in the server's root-only
+   `/etc/dsh-bridge-mobile-relay/registration.env`. Use only trusted relay
+   addresses in the plugin's list, since the registration secret is shared
+   across that list. Phones pair with the plugin using its QR code.
+4. Check `systemctl status dsh-bridge-mobile-relay`, the public `/healthz`
+   response and the plugin's connected tunnel state. To disable this service,
+   remove its HTTPS route and run
+   `sudo systemctl disable --now dsh-bridge-mobile-relay.service`.
+
 ## Mobile plugin FRP
 
 On a release-managed Linux Hub, an optional systemd service accepts the
