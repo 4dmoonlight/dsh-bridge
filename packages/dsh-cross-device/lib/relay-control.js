@@ -113,6 +113,7 @@ export function createRelayController(ctx, pairing) {
     }
     try {
       ensureLoopback()
+      if (typeof WebSocket !== 'function') throw relayError('relay_not_supported', 503)
       const certificate = await (current.certificate ??= (pairing ? pairing.certificate(current.identity) : createRelayCertificate()).catch(error => {
         current.certificate = null
         throw error
@@ -180,14 +181,12 @@ export function createRelayController(ctx, pairing) {
   function enable(identity) {
     if (closed) throw relayError('relay_closed')
     if (hasControlIdentity(identity)) return
-    ensureLoopback()
-    if (typeof WebSocket !== 'function') throw relayError('relay_not_supported', 503)
     startControl(identity, false)
   }
 
   function setPortalAccess(identity, enabled) {
     if (!hasControlIdentity(identity)) {
-      if (enabled) throw relayError('remote_control_required', 409)
+      if (enabled) throw relayError('relay_not_ready', 409)
       if (control?.portalAccess) disable()
       return
     }
@@ -329,7 +328,7 @@ export function createRelayController(ctx, pairing) {
   }
 
   return {
-    enable, disable, setPortalAccess, open,
+    enable, setPortalAccess, open,
     route: deviceId => [...views].findLast(view => view.deviceId === deviceId && view.carrier)?.carrier.route,
     reset() {
       for (const release of views) release()

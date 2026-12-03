@@ -163,18 +163,18 @@ async function enter(bridge, registration, ordinal, abort) {
   return { socket, join: await bridge.sent('join', ordinal) }
 }
 
-test('control changes are owner-guarded, local only, and require ordinary sharing first', async (t) => {
+test('automatic Google host keeps browser portal opt-in local and owner-guarded', async (t) => {
   const bridge = fixture(t)
-  await assertStatus(bridge, false, false)
+  await assertStatus(bridge, true, false)
   assert.equal(errorCode(await bridge.call('portal-control', enable, { owner: false })), 'forbidden')
   assert.equal(errorCode(await bridge.call('portal-control', enable, { header: '' })), 'forbidden')
   assert.equal(errorCode(await bridge.call('portal-control', enable, { origin: hub })), 'local_control_only')
   assert.equal(errorCode(await bridge.call('portal-control', disable, { address: '192.0.2.1' })), 'local_control_only')
   assert.equal(errorCode(await bridge.call('portal-control', { enabled: 'true' })), 'invalid_body')
-  assert.equal(errorCode(await bridge.call('portal-control', enable)), 'remote_control_required')
   assert.deepEqual(await bridge.call('portal-control', disable), ok)
-  assert.equal(bridge.wire.length, 0)
-  await assertStatus(bridge, false, false)
+  const normal = await bridge.sent('host')
+  assert.equal(normal.frame.portal_access, undefined)
+  await assertStatus(bridge, true, false)
 })
 
 test('legacy identities cannot enable portal sharing', async (t) => {
@@ -200,8 +200,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   const bridge = fixture(t)
   const viewer = new AbortController()
   t.after(() => viewer.abort())
-  await assertStatus(bridge, false, false)
-  assert.deepEqual(await bridge.call('control', enable), ok)
+  await assertStatus(bridge, true, false)
   const normal = await bridge.sent('host')
   const { fingerprint, ...initial } = normal.frame
   assert.match(fingerprint, /^[a-f0-9]{64}$/)
@@ -251,22 +250,13 @@ test('portal control rotates the wire registration and kills live and pending lo
   const next = await bridge.sent('host', 3)
   assert.equal(next.frame.portal_access, true)
   const secondary = await enter(bridge, next, 3, viewer)
-  assert.deepEqual(await bridge.call('control', disable), ok)
+  bridge.restart()
   assert.equal(next.socket.readyState, 3)
   assert.equal(secondary.join.socket.readyState, 3)
-  await assertStatus(bridge, false, false)
-  assert.deepEqual(await bridge.call('control', enable), ok)
-  const normalAgain = await bridge.sent('host', 4)
-  assert.equal(Object.hasOwn(normalAgain.frame, 'portal_access'), false)
+  const restarted = await bridge.sent('host', 4)
+  assert.equal(restarted.frame.fingerprint, fingerprint)
+  assert.equal(Object.hasOwn(restarted.frame, 'portal_access'), false)
   await assertStatus(bridge, true, false)
-
-  assert.deepEqual(await bridge.call('portal-control', enable), ok)
-  const beforeRestart = await bridge.sent('host', 5)
-  assert.equal(beforeRestart.frame.portal_access, true)
-  bridge.restart()
-  assert.equal(beforeRestart.socket.readyState, 3)
-  await assertStatus(bridge, false, false)
-  assert.equal(errorCode(await bridge.call('portal-control', enable)), 'remote_control_required')
 })
 
 test('first ciphertext arriving with the connected notification survives rendezvous', async t => {

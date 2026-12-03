@@ -159,6 +159,11 @@ async function startDsh(name, fixtureWeb) {
   }), { mode: 0o600 });
 
   const port = await freePort();
+  return launchDsh({ name, home, env, port, overlay, configPath, frpLocalPort });
+}
+
+async function launchDsh(profile) {
+  const { name, home, env, port, overlay, configPath, frpLocalPort } = profile;
   const authority = '127.0.0.1:' + port;
   const origin = 'http://' + authority;
   const child = spawn(dsh, ['web', '--patch', overlay, '--no-open', '--host', '127.0.0.1', '--port', String(port)],
@@ -190,7 +195,13 @@ async function startDsh(name, fixtureWeb) {
       resolve(url.pathname + url.search);
     });
   });
-  return { port, authority, origin, launchPath, configPath, frpLocalPort };
+  async function restart() {
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await exited;
+    return launchDsh(profile);
+  }
+  return { port, authority, origin, launchPath, configPath, frpLocalPort, restart };
 }
 
 function http(device, path, { method = 'GET', cookie, body, headers = {} } = {}) {
@@ -344,8 +355,6 @@ async function browserPortalSmoke() {
   const before = await http(control, '/remote/api/devices', { cookie: owner });
   assert.equal(before.status, 200);
   assert.deepEqual(JSON.parse(before.text).devices, []);
-  assert.equal((await api(target, targetOwner, '/portal-control', { enabled: true })).status, 409);
-  assert.equal((await api(target, targetOwner, '/control', { enabled: true })).status, 200);
   await waitForPeer(target, targetOwner, value => value.control_ready === true);
   assert.deepEqual(JSON.parse((await http(control, '/remote/api/devices', { cookie: owner })).text).devices, []);
   assert.equal((await api(target, targetOwner, '/portal-control', { enabled: true })).status, 200);
@@ -461,10 +470,10 @@ try {
   if (portalMode) await browserPortalSmoke();
   else {
   const a = await startDsh('viewer');
-  const b = await startDsh('target');
+  let b = await startDsh('target');
   assert.equal((await api(a, undefined, '/status')).status, 401);
   const aCookie = await login(a);
-  const bCookie = await login(b);
+  let bCookie = await login(b);
   assert.equal((await http(a, localApi + '/status', { cookie: aCookie })).status, 403);
   assert.equal((await http(a, localApi + '/status', {
     cookie: aCookie, headers: { 'x-cross-device': '1', origin: b.origin },
@@ -477,12 +486,11 @@ try {
     method: 'POST', body: { device_id: 'unrelated', device_name: 'Not paired', platform: 'macos' },
   });
   assert.equal(unrelated.status, 200);
-  const { devices } = await waitForPeer(a, aCookie, value => value.devices[0]?.status === 'online');
+  const { devices } = await waitForPeer(a, aCookie, value => value.devices[0]?.status === 'online' && value.devices[0]?.web_enabled);
   assert.equal(devices.length, 1);
   const [peer] = devices;
   assert.equal(peer.device_name, 'target');
-  assert.equal(peer.web_enabled, false);
-  assert.equal(ok(await api(b, bCookie, '/status')).remote_control_enabled, false);
+  assert.equal(ok(await api(b, bCookie, '/status')).remote_control_enabled, true);
   const target = { device_id: peer.device_id };
   assert.equal((await api(a, aCookie, '/open', target)).status, 403, 'Google login alone cannot open a peer');
   const frp = frpMode && await startFrp(b.frpLocalPort);
@@ -492,10 +500,9 @@ try {
   const viewer = ok(await api(b, bCookie, '/status')).devices.find(device => device.device_name === 'viewer');
   ok(await api(a, aCookie, '/pair/peer', { ...target, card: cardB }));
   ok(await api(b, bCookie, '/pair/peer', { device_id: viewer.device_id, card: cardA }));
-  assert.equal((await api(a, aCookie, '/open', target)).status, 409);
-
-  ok(await api(b, bCookie, '/control', { enabled: true }));
   await waitForPeer(b, bCookie, value => value.control_ready === true);
+  // Reuse the paired profile and open it remotely before anyone visits the target UI.
+  b = await b.restart();
   await waitForPeer(a, aCookie, value => value.devices[0]?.web_enabled === true);
   if (frp) await waitForFrp(frp.remotePort);
   const entry = new URL(ok(await api(a, aCookie, '/open', target)).entry_url);
@@ -559,18 +566,20 @@ try {
   assert.equal(active.status, 101, 'expected the original DSH WebSocket over relay');
   assert.ok(active.socket);
   const closedStream = once(active.socket, 'close');
-  ok(await api(b, bCookie, '/control', { enabled: false }));
+  bCookie = await login(b);
+  ok(await api(b, bCookie, '/pair/peer', { device_id: viewer.device_id, remove: true }));
   let closeTimer;
   try {
     await Promise.race([closedStream, new Promise((_, reject) => {
       closeTimer = setTimeout(() => { active.socket.destroy(); reject(new Error('revoked WS did not close')); }, 5000);
     })]);
   } finally { clearTimeout(closeTimer); }
-  await waitForPeer(a, aCookie, value => value.devices[0]?.web_enabled === false);
-  assert.equal((await api(a, aCookie, '/open', target)).status, 409);
+  await waitForPeer(b, bCookie, value => value.control_ready && value.devices[0]?.paired === false);
+  await waitForPeer(a, aCookie, value => value.devices[0]?.web_enabled === true);
+  assert.notEqual((await api(a, aCookie, '/open', target)).status, 200, 'the target rejects a previously paired viewer');
   const staleView = await http(view, '/', { cookie: browserCookie }).catch(() => ({ status: 503 }));
   assert.notEqual(staleView.status, 200, 'old relay view cannot reconnect after revocation');
-  console.log('Paired Web E2E OK:', managedFrp ? 'managed FRP and same-view Hub failover' : frp ? 'FRP forwarding' : 'encrypted Hub forwarding', 'with Google discovery, native DSH and revocation');
+  console.log('Paired Web E2E OK:', managedFrp ? 'managed FRP and same-view Hub failover' : frp ? 'FRP forwarding' : 'encrypted Hub forwarding', 'with automatic hosting after restart, native DSH and unpair revocation');
   }
 } finally {
   await Promise.all(children.map(async child => {

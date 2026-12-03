@@ -3,11 +3,11 @@
 1. Update the Hub and both Cross-device plugins. Sign into the same Hub with the same Google account on each Mac. Google identifies devices eligible for pairing.
 2. To use FRP, set **本机 FRP 公网地址** on each Mac that will host views, for example `frp.example.com:6002`. Choose a distinct allowed TCP port for each Bridge and each mobile plugin. Save before exchanging cards. An empty address selects the encrypted Hub route.
 3. On each Mac, click **显示本机配对卡**. Exchange the two public cards over a trusted channel such as AirDrop. Paste the other Mac’s card into **对方配对卡** and click **导入配对卡** beside its Google-discovered device. This pins each device’s certificate locally. A card includes its Hub, device ID, certificate fingerprint and optional FRP address. After changing the FRP address, reimport that Mac’s card.
-4. On the target Mac, enable **允许远程控制本机**. On the viewing Mac, click **打开 Web**. The device row shows the active FRP or Hub route. Remote access starts off after each restart. **解除配对** removes a stored fingerprint and closes active views.
+4. Click **打开 Web** beside the paired Mac. The device row shows the active FRP or Hub route. The plugin hosts automatically after Google sign-in and restores access for paired Macs whenever DSH starts. **解除配对** removes a stored fingerprint and closes active views.
 
 ### FRP setup
 
-With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed under `~/.config/dsh-bridge-frp/`, enter its server hostname and a free **proxy** port in the panel. Keep the mobile plugin’s own proxy port reserved. The server must allow the Bridge port in frps and the firewall. Its control port (typically 7000) is separate. The plugin starts a dedicated outbound frpc when hosting is enabled, using the existing token file and trusted server certificate. It looks for a cached mobile-plugin frpc or a binary on PATH. Set `DSH_BRIDGE_FRPC_BIN` to select an absolute executable path.
+With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed under `~/.config/dsh-bridge-frp/`, enter its server hostname and a free **proxy** port in the panel. Keep the mobile plugin’s own proxy port reserved. The server must allow the Bridge port in frps and the firewall. Its control port (typically 7000) is separate. The plugin starts a dedicated outbound frpc when the signed-in host registers, using the existing token file and trusted server certificate. It looks for a cached mobile-plugin frpc or a binary on PATH. Set `DSH_BRIDGE_FRPC_BIN` to select an absolute executable path.
 
 For an independently managed frpc, set `DSH_BRIDGE_FRPC_MODE=external` and map your public TCP port to `127.0.0.1:51988` on the target. `DSH_BRIDGE_FRP_LOCAL_PORT` overrides this loopback port when multiple DSH profiles share a Mac. Forward only to the Bridge listener. The listener checks the active Google lease and paired device certificate before admitting any HTTP/2 streams. The raw DSH Web port and native credentials stay local.
 
@@ -19,8 +19,8 @@ A configured Hub serves the device list at its HTTPS origin plus /remote.
 A viewing phone or computer needs only a browser. Sign into Google with the
 same account as the target, then select an online target that has explicitly
 allowed access from the server website. This opens the target’s actual DSH
-Web, not a copy of its UI. Both target switches start off after a DSH restart.
-Turning either switch off disconnects active browser sessions. The original
+Web, not a copy of its UI. The portal switch starts off after a DSH restart.
+Turning it off disconnects active browser sessions. The original
 plugin-to-plugin mode does not require enabling the browser mode.
 
 **Trust the Hub and its HTTPS reverse proxy.** This mode terminates the Web
@@ -112,11 +112,11 @@ with Google without resetting their identity or legacy sync settings.
 
 ## Access and revocation
 
-- The switch grants locally paired devices on the same Google account **DSH owner
-  access** while it is on. This includes actions DSH itself allows, such as
+- Mutually paired Macs on the same Google account have **DSH owner access**
+  while the target plugin is running. This includes actions DSH itself allows, such as
   running Agent turns and using enabled terminals. It is not OS screen sharing.
-- Turning the switch off from the target's local DSH immediately closes its
-  active relay sockets and prevents reconnection with an old lease. It cannot
+- Removing a pairing on the target immediately closes its active relay sockets
+  and prevents the removed device from reconnecting. It cannot
   undo actions already taken or revoke other independent DSH access paths.
   If another device is lost, remove its pairing on each target. Existing
   Web credentials are persistent, and legacy unpairing is not device revocation.

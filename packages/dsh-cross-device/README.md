@@ -1,6 +1,6 @@
 # dsh-cross-device
 
-在 **DeepSeek Harness** 的「跨设备」可找到登录同一 Google 账号的设备。点击在线且允许远程控制的设备，在新标签页打开它实际运行的 DSH Web（插件、侧栏、工作区和会话）。不镜像屏幕，不在本机重画会话界面。
+在 **DeepSeek Harness** 的「跨设备」可找到登录同一 Google 账号的设备。点击已配对且在线的设备，在新标签页打开它实际运行的 DSH Web（插件、侧栏、工作区和会话）。不镜像屏幕，不在本机重画会话界面。
 
 配套服务端:[dsh-bridge](https://github.com/4dmoonlight/dsh-bridge)。
 
@@ -46,9 +46,9 @@ DSH_PROFILE=~/.dsh/profiles/desktop ./scripts/install.sh
 1. 更新 Hub 和两边的插件。在「跨设备」用同一个 Google 账号登录。
 2. 如需优先使用 FRP，先填写本机专属的公网代理地址，例如 `frp.example.com:6002`。分配一个与手机插件不同的端口。
 3. 两台 Mac 各点「显示本机配对卡」，通过隔空投送等可信渠道交换，在对方设备旁「导入配对卡」。
-4. 被控 Mac 开启「允许远程控制本机」，另一台点「打开 Web」。FRP 和 Hub 备用线路均在两台 Mac 间使用双向认证的 TLS 1.3。
+4. 在任一台 Mac 点击对方的「打开 Web」。DSH 重启后自动恢复已配对设备的访问。FRP 和 Hub 备用线路均在两台 Mac 间使用双向认证的 TLS 1.3。
 
-关闭开关会断开中转访问。受控范围是目标 DSH Web，不是屏幕共享。详见 [Web 接入说明](../../docs/WEB-ACCESS.md)。
+点击「解除配对」会断开现有连接并撤销对方的访问权限。受控范围是目标 DSH Web，不是屏幕共享。详见 [Web 接入说明](../../docs/WEB-ACCESS.md)。
 
 ## 卸载
 

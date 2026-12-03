@@ -1,4 +1,4 @@
-/** Google-bound discovery and owner-approved remote DSH Web. */
+/** Google-bound discovery and automatic hosting for paired Macs. */
 import { createHubClient } from './hub-client.js'
 import { createGoogleWebLogin, GOOGLE_HANDOFF, serveGoogleHandoff } from './google-web.js'
 import { createRelayController } from './relay-control.js'
@@ -104,6 +104,13 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     return pending
   }
 
+  function announceIdentity() {
+    if (stopped) return
+    const identity = identityOf(getConfig())
+    if (identity?.login_provider === 'google') relay.enable(relayIdentity(identity))
+    void publishPresence().catch(() => {})
+  }
+
   function receiveIdentity(hub, result, provider = null) {
     if (typeof result?.device_id !== 'string' || !DEVICE_ID.test(result.device_id) ||
         typeof result.token !== 'string' || !TOKEN.test(result.token)) {
@@ -111,7 +118,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     }
     saveIdentity({ hub_url: hub, device_id: result.device_id, token: result.token,
       ...(provider ? { login_provider: provider } : {}) })
-    void publishPresence().catch(() => {})
+    announceIdentity()
   }
 
   const google = createGoogleWebLogin({
@@ -126,7 +133,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       }
       const next = { ...existing, login_provider: 'google' }
       saveIdentity(next)
-      void publishPresence().catch(() => {})
+      announceIdentity()
     },
   })
 
@@ -185,16 +192,6 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
         !localAddresses.includes(req.socket.remoteAddress)) {
       throw failure('local_control_only', 403)
     }
-  }
-
-  async function setControl(body, req) {
-    requireLocalControl(req)
-    if (typeof body.enabled !== 'boolean') throw failure('invalid_body')
-    const identity = requireGoogleIdentity()
-    // Opt in for this running DSH instance only. Restarts never grant remote access.
-    if (body.enabled) relay.enable(relayIdentity(identity))
-    else relay.disable()
-    return { ok: true }
   }
 
   function setPortalControl(body, req) {
@@ -278,7 +275,6 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     return { ok: true }
   }, true)
   register('/status', 'GET', status)
-  register('/control', 'POST', setControl)
   register('/portal-control', 'POST', setPortalControl)
   register('/open', 'POST', open)
   register('/google/start', 'POST', google.start, true)
@@ -287,7 +283,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
 
   const timer = setInterval(() => void publishPresence().catch(() => {}), HEARTBEAT_MS)
   timer.unref?.()
-  void publishPresence().catch(() => {})
+  announceIdentity()
   return () => {
     stopped = true
     relay.close()

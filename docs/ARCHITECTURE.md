@@ -34,7 +34,7 @@ inbound port on the Mac.
 
 ## Open a paired device’s Web
 
-The two Mac plugins sign into the same Hub through Google and exchange public pairing cards over a trusted channel. Each keeps its device private key locally. The target opens an outbound control WebSocket while sharing is enabled. The Hub validates both Google identities and announces the expiring view lease to the target. The viewer first dials the FRP endpoint recorded in its local peer card. If that connection fails it dials through Hub WebSockets instead. Both carriers require the same mutual TLS 1.3 pins and lease binding. The target admits HTTP/2 streams to the native Web proxy only after those checks. Its dedicated FRP listener binds to loopback. See [Web access setup](WEB-ACCESS.md).
+The two Mac plugins sign into the same Hub through Google and exchange public pairing cards over a trusted channel. Each keeps its device private key locally. The target opens an outbound control WebSocket after Google sign-in and on startup with a saved Google identity. The Hub validates both Google identities and announces the expiring view lease to the target. The viewer first dials the FRP endpoint recorded in its local peer card. If that connection fails it dials through Hub WebSockets instead. Both carriers require the same mutual TLS 1.3 pins and lease binding. The target admits HTTP/2 streams to the native Web proxy only after those checks. Its dedicated FRP listener binds to loopback. See [Web access setup](WEB-ACCESS.md).
 
 
 ## Components

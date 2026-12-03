@@ -78,7 +78,7 @@ hosts are covered. Before testing with real data:
    the native WebSocket. Another account must not see or open the device.
 4. Sign out and verify the browser's view disconnects. Reopen it, turn off
    server-web access on the target, and verify the old view cannot reconnect.
-   Do not enable either switch automatically during rollout.
+   The browser portal requires separate local opt-in after each DSH restart.
 
 On rollback, disable the data-origin edge route first, then revert or disable
 the Hub portal. An older Hub or a Hub with the portal disabled must not receive

@@ -55,15 +55,16 @@ multi-tenant. Offline session snapshots are readable by the Hub. Paired Mac Web 
   delivered to the viewing DSH browser and redeemed with a server-held verifier
   and browser binding. The Hub never transfers a Web credential in a URL.
 - The current Web relay requires verified equal Google subjects, not an older
-  invitation or a claimed email. The target only accepts new relay streams while
-  its opt-in is active and destroys all of them when disabled or disconnected.
+  invitation or a claimed email. Google-bound plugins register automatically at sign-in and startup. The target
+  requires a locally pinned viewer certificate for each desktop connection.
+  Removing a pairing closes active connections and blocks that peer from reconnecting.
 - The viewing browser connects to a temporary loopback port and a fresh
   per-view hostname under .localhost for browser cookie isolation. For paired Mac access the plugins use TLS 1.3 with mutual certificate pinning. The pins come from locally imported device cards. Native DSH cookies and browser content stay inside the device channel. Google identity and short-lived leases govern admission. FRP and Hub relay operators can still observe metadata and disrupt availability. Enabling the separate browser portal grants the Hub access as described below.
-- The plugin requires same-origin DSH owner admission and local loopback for the
-  control switch. The relay gates every browser request, forwards only to the
+- The plugin requires same-origin DSH owner admission and local loopback for pairing
+  changes and the separate portal switch. The relay gates every browser request, forwards only to the
   target's fixed DSH listener and blocks the target's Cross-device settings
   and login-grant endpoints. The viewing device can still perform DSH owner
-  actions for enabled features; the switch is not an OS sandbox.
+  actions for enabled features, including available DSH terminals.
 - Revoking access closes both HTTP and upgraded streams, but does not undo DSH
   actions already taken or revoke separate direct access. The older direct-URL
   API is retained for backward compatibility. See [Web access setup](WEB-ACCESS.md).

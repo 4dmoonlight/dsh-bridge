@@ -197,11 +197,11 @@ HTTPS routes use the Web Bearer credential of a Google-bound device:
 
 | Route | Body or result |
 | --- | --- |
-| GET /api/v1/web/relay/devices | {devices, control_ready}; other devices with the same Google subject, with online and opt-in state |
+| GET /api/v1/web/relay/devices | {devices, control_ready}; other devices with the same Google subject, with presence and host registration state |
 | POST /api/v1/web/relay/open | {device_id, authority, grant_hash} → {lease_id, fingerprint, expires_at} |
 | POST /api/v1/web/relay/close | {lease_id} → {closed}; idempotently releases the authenticated viewer’s lease |
 
-There is one outbound control socket per opted-in target, and two outbound
+There is one outbound control socket per registered target, and two outbound
 socket legs per active data connection, at the exact upgrade path
 `/api/v1/web/relay`. Initial frames are `host` (fingerprint), `viewer`
 (lease_id), or `join` (connection_id), each with the device token in the first
@@ -216,7 +216,7 @@ base64 chunks and individual acknowledgments.
 
 ### Paired Mac carriers
 
-New plugins register with `mux: true, paired: true` and request a desktop lease with `paired: true`. The Hub requires matching capabilities for each desktop lease. An updated host receives a `paired_lease` control frame with the requesting Google device ID, lease ID, authority, grant hash and expiration. Lease closure sends `paired_close`. The host also expires leases independently and closes their carriers when its control socket or local sharing permission ends. Only explicitly enabled portal sessions carry the separate `portal: true` incoming flag.
+New plugins register with `mux: true, paired: true` and request a desktop lease with `paired: true`. The Hub requires matching capabilities for each desktop lease. An updated host receives a `paired_lease` control frame with the requesting Google device ID, lease ID, authority, grant hash and expiration. Lease closure sends `paired_close`. The host also expires leases independently and closes their carriers when its control socket closes or a device is unpaired. Only explicitly enabled portal sessions carry the separate `portal: true` incoming flag.
 
 A viewer uses the FRP endpoint in its locally imported peer card. Both plugins require TLS 1.3 and the locally pinned SHA-256 digest of the peer's DER certificate. After TLS, the viewer sends a 64-byte preface consisting of the 32 ASCII bytes of the lease ID followed by SHA-256 over UTF-8 `JSON.stringify([lease_id, authority, grant_hash, expires_at])`. The target verifies the lease, binding and viewer fingerprint and sends byte `0x01` before HTTP/2 begins. Fallback performs the same handshake over the existing WSS relay. Neither network path can replace the locally pinned identities. Old unpaired host/viewer implementations can still communicate with each other on an updated Hub.
 

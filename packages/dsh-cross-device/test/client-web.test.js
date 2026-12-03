@@ -21,7 +21,7 @@ const googleAuthorization = googleEndpoint + '?' + new URLSearchParams({
 const peer = { paired: true, device_id: 'peer', device_name: '远程设备', status: 'online', web_enabled: true }
 const status = (overrides = {}) => ({
   hub_url: 'https://hub.example/', joined: true, login_provider: 'google', web_error: null,
-  remote_control_enabled: false, control_ready: false, devices: [peer], ...overrides,
+  remote_control_enabled: true, control_ready: false, devices: [peer], ...overrides,
 })
 const signedOut = (overrides = {}) => status({ joined: false, login_provider: null, devices: [], ...overrides })
 const hubLabel = '中继地址（Hub）'
@@ -95,13 +95,13 @@ function mount(t, route, options = {}) {
     assert.equal(timers.size, 0)
     assert.equal(listeners.size, 0)
     for (const { url, path, init, body } of requests) {
-      assert.match(url, /^\/api\/cross-device\/web\/(?:status|control|portal-control|open|google\/start|pair\/(?:peer|card|frp))$/)
+      assert.match(url, /^\/api\/cross-device\/web\/(?:status|portal-control|open|google\/start|pair\/(?:peer|card|frp))$/)
       assert.equal(init.headers['x-cross-device'], '1')
       assert.equal(init.mode, 'same-origin')
       assert.equal(init.credentials, 'same-origin')
       assert.equal(init.redirect, 'error')
       assert.equal(init.cache, 'no-store')
-      assert.equal(init.referrerPolicy, ([googleStart, '/web/control', portalControl].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
+      assert.equal(init.referrerPolicy, ([googleStart, portalControl].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
       assert.equal(init.headers.authorization, undefined)
       if (init.method === 'POST') {
         assert.equal(init.headers['content-type'], 'application/json')
@@ -126,7 +126,6 @@ const google = (tree) => button(tree, '使用 Google 登录')
 const input = (tree, label) => nodes(tree, 'label').find((node) => node.children[0] === label)?.children.find((node) => node?.type === 'input')
 const change = (tree, label, value) => input(tree, label).props.onChange({ target: { value } })
 const control = (tree) => input(tree, '允许远程控制本机')
-const toggle = (tree, checked) => control(tree).props.onChange({ target: { checked } })
 const portal = (tree) => input(tree, '允许从服务器网页访问本机')
 const togglePortal = (tree, checked) => portal(tree).props.onChange({ target: { checked } })
 function popup() {
@@ -154,7 +153,7 @@ test('shows only same-account Web presence and handles polling, focus, and retry
   }))
   let tree = await panel.settle()
   assert.doesNotMatch(JSON.stringify(tree), /hidden-/)
-  assert.deepEqual(nodes(tree, 'li').map((row) => text(row.children[0])), ['远程设备在线', '离线设备离线', '未开设备在线未开放远程控制'])
+  assert.deepEqual(nodes(tree, 'li').map((row) => text(row.children[0])), ['远程设备在线', '离线设备离线', '未开设备在线远程连接未就绪'])
   assert.deepEqual(nodes(tree, 'li').map((row) => button(row, '打开 Web').props.disabled), [false, true, true])
   for (const row of nodes(tree, 'li').slice(1)) button(row, '打开 Web').props.onClick()
   assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
@@ -430,53 +429,25 @@ test('maps Google errors without reflecting server text', async (t) => {
   }
 })
 
-test('defaults control to off and confirms native owner access only when enabling', async (t) => {
+test('shows automatic host readiness without asking for local approval', async t => {
   let current = status()
-  let approved = false, confirmations = 0
-  const panel = mount(t, ({ path, body }) => {
-    if (path === '/web/status') return current
-    assert.equal(path, '/web/control')
-    assert.deepEqual(body, { enabled: !current.remote_control_enabled })
-    current = status({ remote_control_enabled: body.enabled })
-    return { ok: true }
-  }, { confirm(message) {
-    confirmations++
-    assert.match(message, /同一 Google 账号.*所有者.*DSH 终端.*不是屏幕共享/)
-    return approved
-  } })
+  const panel = mount(t, ({ path }) => {
+    assert.equal(path, '/web/status')
+    return current
+  }, { confirm() { assert.fail('paired hosting needs no local confirmation') } })
   panel.render()
   let tree = await panel.settle()
-  assert.equal(control(tree).props.role, 'switch')
-  assert.equal(control(tree).props.checked, false)
-  assert.equal(control(tree).props.disabled, false)
-  assert.match(text(tree), /远程控制已关闭/)
-  assert.doesNotMatch(text(tree), /Web 邀请码|本机 DSH Web HTTPS 地址/)
-  assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
-  toggle(tree, true)
-  assert.equal(confirmations, 1)
-  assert.equal(panel.requests.length, 1)
-  assert.equal(control(panel.render()).props.checked, false)
-
-  approved = true
-  toggle(tree, true)
-  tree = await panel.settle()
-  assert.equal(control(tree).props.checked, true)
-  assert.match(text(tree), /已允许远程控制，等待中继就绪/)
-  current = { ...current, control_error: 'relay_certificate_error' }
+  assert.equal(control(tree), undefined)
+  assert.match(text(tree), /正在连接中继/)
+  current = status({ control_error: 'relay_certificate_error' })
   panel.tick()
   tree = await panel.settle()
   assert.match(text(tree), /无法验证中继的安全凭证/)
   assert.equal(open(tree).props.disabled, false, 'local host readiness does not affect outgoing opens')
-  current = { ...current, control_ready: true, control_error: null }
+  current = status({ control_ready: true })
   panel.tick()
   tree = await panel.settle()
-  assert.match(text(tree), /远程控制已就绪/)
-  toggle(tree, false)
-  tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
-  assert.match(text(tree), /其他设备无法再通过中继访问本机/)
-  assert.equal(confirmations, 2, 'turning off must not prompt again')
-  assert.deepEqual(panel.requests.filter((req) => req.path === '/web/control').map((req) => req.body), [{ enabled: true }, { enabled: false }])
+  assert.match(text(tree), /已配对的 Mac 可直接连接/)
 })
 
 test('requires separate plaintext and owner consent for server browser access', async (t) => {
@@ -485,11 +456,8 @@ test('requires separate plaintext and owner consent for server browser access', 
   const confirmations = []
   const panel = mount(t, ({ path, body }) => {
     if (path === '/web/status') return current
-    if (path === portalControl) current = { ...current, portal_access_enabled: body.enabled }
-    else {
-      assert.equal(path, '/web/control')
-      current = status({ remote_control_enabled: body.enabled })
-    }
+    assert.equal(path, portalControl)
+    current = { ...current, portal_access_enabled: body.enabled }
     return { ok: true }
   }, { confirm(message) { confirmations.push(message); return approved } })
   panel.render()
@@ -499,20 +467,9 @@ test('requires separate plaintext and owner consent for server browser access', 
   let tree = await panel.settle()
   assert.equal(portal(tree).props.role, 'switch')
   assert.equal(portal(tree).props.checked, false, 'old status without portal_access_enabled defaults to off')
-  assert.equal(portal(tree).props.disabled, true)
-  togglePortal(tree, true)
-  assert.equal(confirmations.length, 0)
-
-  approved = true
-  toggle(tree, true)
-  tree = await panel.settle()
-  assert.equal(control(tree).props.checked, true)
-  assert.equal(portal(tree).props.checked, false)
   assert.equal(portal(tree).props.disabled, false)
-  approved = false
   togglePortal(tree, true)
-  assert.match(confirmations[0], /同一 Google 账号.*所有者/)
-  assert.match(confirmations[1], /中继（Hub）和终止 TLS 的服务器.*整个中继租约期间.*明文 DSH 内容.*DSH 所有者/)
+  assert.match(confirmations[0], /中继（Hub）和终止 TLS 的服务器.*整个中继租约期间.*明文 DSH 内容.*DSH 所有者/)
   assert.equal(panel.requests.some(({ path }) => path === portalControl), false)
   approved = true
   togglePortal(tree, true)
@@ -520,12 +477,10 @@ test('requires separate plaintext and owner consent for server browser access', 
   assert.equal(portal(tree).props.checked, true)
   assert.deepEqual(panel.requests.find(({ path }) => path === portalControl).body, { enabled: true })
 
-  toggle(tree, false)
+  togglePortal(tree, false)
   tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
   assert.equal(portal(tree).props.checked, false)
-  assert.equal(portal(tree).props.disabled, true)
-  assert.equal(confirmations.length, 3, 'turning off must not prompt again')
+  assert.equal(confirmations.length, 2, 'turning off must not prompt again')
 })
 
 test('can turn off portal access locally during a Hub outage and stale refresh', async (t) => {
@@ -548,49 +503,19 @@ test('can turn off portal access locally during a Hub outage and stale refresh',
   togglePortal(panel.render(), false)
   assert.equal(obsolete.init.signal.aborted, true)
   tree = await panel.settle()
-  assert.equal(control(tree).props.checked, true)
   assert.equal(portal(tree).props.checked, false)
   assert.equal(portal(tree).props.disabled, true)
   stale.resolve(status({ remote_control_enabled: true, portal_access_enabled: true, control_ready: true }))
   assert.equal(portal(await panel.settle()).props.checked, false)
 })
 
-test('can revoke control despite an unreachable Hub and prevents stale polling from restoring the switch', async (t) => {
-  const stale = deferred()
-  let current = status({ remote_control_enabled: true, web_error: 'relay_unavailable' })
-  let reads = 0
-  const panel = mount(t, ({ path, body }) => {
-    if (path === '/web/status') return ++reads === 2 ? stale.promise : current
-    assert.equal(path, '/web/control')
-    assert.deepEqual(body, { enabled: false })
-    current = status({ web_error: 'relay_unavailable' })
-    return { ok: true }
-  }, { confirm() { assert.fail('revocation never requires confirmation') } })
-  panel.render()
-  let tree = await panel.settle()
-  assert.match(text(tree), /无法连接远程控制中继/)
-  assert.equal(control(tree).props.checked, true)
-  assert.equal(control(tree).props.disabled, false)
-  panel.focus()
-  const obsolete = panel.requests.at(-1)
-  toggle(panel.render(), false)
-  assert.equal(obsolete.init.signal.aborted, true)
-  tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
-  assert.equal(control(tree).props.disabled, true, 'cannot enable while Hub status reports an error')
-  stale.resolve(status({ remote_control_enabled: true, control_ready: true }))
-  tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
-  assert.doesNotMatch(text(tree), /远程控制已就绪/)
-})
-
-test('still attempts local revocation when refresh fails after a valid Google status', async (t) => {
+test('still attempts portal revocation when refresh fails after a valid Google status', async (t) => {
   let reads = 0
   const panel = mount(t, ({ path, body }) => {
     if (path === '/web/status') return ++reads === 1
-      ? status({ remote_control_enabled: true, control_ready: true })
+      ? status({ portal_access_enabled: true, control_ready: true })
       : { http: 502, data: { error: { code: 'hub_unavailable' } } }
-    assert.equal(path, '/web/control')
+    assert.equal(path, portalControl)
     assert.deepEqual(body, { enabled: false })
     return { ok: true }
   })
@@ -598,11 +523,11 @@ test('still attempts local revocation when refresh fails after a valid Google st
   await panel.settle()
   panel.tick()
   let tree = await panel.settle()
-  assert.equal(control(tree).props.disabled, false)
-  toggle(tree, false)
+  assert.equal(portal(tree).props.disabled, false)
+  togglePortal(tree, false)
   tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
-  assert.match(text(tree), /已关闭远程控制/)
+  assert.equal(portal(tree).props.checked, false)
+  assert.match(text(tree), /已关闭从服务器网页访问本机/)
 })
 
 test('keeps the persisted toggle state after a rejected change', async (t) => {
@@ -610,9 +535,9 @@ test('keeps the persisted toggle state after a rejected change', async (t) => {
     http: 403, data: { error: { code: 'local_control_only', message: 'hidden-email@example.test' } },
   })
   panel.render()
-  toggle(await panel.settle(), true)
+  togglePortal(await panel.settle(), true)
   const tree = await panel.settle()
-  assert.equal(control(tree).props.checked, false)
+  assert.equal(portal(tree).props.checked, false)
   assert.match(text(tree), /在本机直接打开 DSH/)
   assert.doesNotMatch(text(tree), /hidden-email/)
 })
@@ -621,7 +546,7 @@ test('explains unavailable targets and relay failures without echoing server dat
   for (const [code, copy] of [
     ['target_unavailable', /对方设备当前不可访问/],
     ['device_not_found', /找不到此设备/],
-    ['web_not_enabled', /对方设备未允许远程控制/],
+    ['web_not_enabled', /对方设备的远程连接尚未就绪/],
     ['relay_not_ready', /中继尚未就绪/],
     ['relay_unavailable', /无法连接远程控制中继/],
     ['relay_certificate_error', /无法验证中继的安全凭证/],

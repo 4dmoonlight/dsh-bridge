@@ -10,7 +10,6 @@ window.__ModuleLoader__.load({
 
     const API = '/api/cross-device'
     const GOOGLE_START_PATH = '/web/google/start'
-    const CONTROL_PATH = '/web/control'
     const PORTAL_CONTROL_PATH = '/web/portal-control'
     const GOOGLE_ORIGIN = 'https://accounts.google.com'
     const GOOGLE_AUTH_PATH = '/o/oauth2/v2/auth'
@@ -46,14 +45,13 @@ window.__ModuleLoader__.load({
       invalid_entry_url: '远端入口无效，已取消打开。',
       relay_not_ready: '中继尚未就绪，请稍后重试。',
       relay_unavailable: '无法连接远程控制中继，请检查连接后重试。',
-      target_unavailable: '对方设备当前不可访问，可能已离线或关闭远程控制。',
+      target_unavailable: '对方设备当前不可访问，请检查对方 DSH 是否在线。',
       device_not_found: '找不到此设备，请刷新设备列表。',
       relay_certificate_error: '无法验证中继的安全凭证，请检查配置后重试。',
       relay_requires_loopback: '本机 DSH 需要监听回环地址才能启用远程控制。',
       relay_not_supported: '本机 DSH 运行环境不支持远程控制，请升级后重试。',
       relay_view_limit: '已打开的远程窗口过多，请关闭不再使用的窗口后重试。',
       local_control_only: '请在本机直接打开 DSH 后修改远程控制设置。',
-      remote_control_required: '请先允许远程控制本机。',
       unauthorized: '凭据无效或已过期，请检查本机 DSH 配置。',
       hub_error: '无法连接中继，请检查中继连接后重试。',
       hub_unavailable: '无法连接中继，请检查中继连接后重试。',
@@ -82,7 +80,7 @@ window.__ModuleLoader__.load({
       frp_client_unavailable: 'FRP 客户端尚未就绪，仍可通过加密中继连接。',
       frp_listener_unavailable: 'FRP 回环端口不可用，已启用加密中继备用线路。',
       device_offline: '对方设备已离线。',
-      web_not_enabled: '对方设备未允许远程控制。',
+      web_not_enabled: '对方设备的远程连接尚未就绪。',
     }
 
     function errorMessage(error) {
@@ -102,7 +100,7 @@ window.__ModuleLoader__.load({
         body: post ? JSON.stringify(payload) : undefined,
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
         // These routes require the real browser Origin even under a no-referrer document policy.
-        ...(([GOOGLE_START_PATH, CONTROL_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/')) ? { referrerPolicy: 'origin' } : null),
+        ...(([GOOGLE_START_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/')) ? { referrerPolicy: 'origin' } : null),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) {
@@ -169,8 +167,7 @@ window.__ModuleLoader__.load({
         has_hub: typeof data.hub_url === 'string' && Boolean(data.hub_url.trim()),
         hub_url: typeof data.hub_url === 'string' ? googleHubAddress(data.hub_url) : '',
         web_error: data.web_error ? errorMessage({ message: typeof data.web_error === 'string' ? data.web_error : undefined }) : '',
-        remote_control_enabled: google && data.remote_control_enabled === true,
-        portal_access_enabled: google && data.remote_control_enabled === true && data.portal_access_enabled === true,
+        portal_access_enabled: google && data.portal_access_enabled === true,
         control_ready: google && data.control_ready === true,
         control_error: typeof data.control_error === 'string' && data.control_error ? errorMessage({ message: data.control_error }) : '',
         frp_endpoint: typeof data.frp_endpoint === 'string' ? data.frp_endpoint : '',
@@ -317,26 +314,9 @@ window.__ModuleLoader__.load({
       const googleHub = hubFixed ? data.hub_url : googleHubAddress(hub)
       const googleNotice = !googleSignedIn && feedback?.scope === 'google' &&
         (feedback.hub === undefined || feedback.hub === googleHub) ? feedback : null
-      const controlEnabled = data?.remote_control_enabled === true
       const portalEnabled = data?.portal_access_enabled === true
-      // Disabling is a local revocation. Never gate it on a Hub response, even
-      // when the switches are shown from the last known local status.
-      const controlDisabled = busy || !googleSignedIn || (!controlEnabled && (web.loading || Boolean(statusError)))
-      const portalDisabled = busy || !googleSignedIn || (!portalEnabled && (!controlEnabled || web.loading || Boolean(statusError)))
-
-      function setControl(enabled) {
-        if (controlDisabled || enabled === controlEnabled) return
-        if (enabled && !window.confirm('开启后，同一 Google 账号下与本机交换过配对卡的设备可作为本机 DSH 的所有者使用原生 DSH（包括 DSH 终端）。这不是屏幕共享。确定开启吗？')) return
-        void run('web', async ({ controller }) => {
-          const result = await request(CONTROL_PATH, controller.signal, { enabled })
-          return () => {
-            requireOk(result)
-            updateWeb((status) => ({ ...status, remote_control_enabled: enabled,
-              portal_access_enabled: enabled && status.portal_access_enabled, control_ready: false, control_error: '' }))
-            return { text: enabled ? '已允许远程控制本机。' : '已关闭远程控制，其他设备无法再通过中继访问本机。' }
-          }
-        })
-      }
+      // An active portal can always be revoked locally, including during a Hub outage.
+      const portalDisabled = busy || !googleSignedIn || (!portalEnabled && (web.loading || Boolean(statusError)))
 
       function setPortalControl(enabled) {
         if (portalDisabled || enabled === portalEnabled) return
@@ -451,14 +431,11 @@ window.__ModuleLoader__.load({
           button('重试', { disabled: busy || web.loading, onClick: () => void refresh() })) : null,
         googleSignedIn ? h('section', { 'aria-label': '本机远程控制', style: S.section },
           h('h2', { style: S.heading }, '本机远程控制'),
-          h('label', { style: S.row }, '允许远程控制本机',
-            h('input', { type: 'checkbox', role: 'switch', checked: controlEnabled, disabled: controlDisabled, onChange: (event) => setControl(event.target.checked === true) })),
-          h('p', { style: S.meta }, '默认关闭，重启 DSH 后需重新开启。关闭后，其他设备对本机 DSH 的中继访问会被切断。'),
-          message(!controlEnabled ? '远程控制已关闭。' : data.control_ready && !statusError ? '远程控制已就绪。' : '已允许远程控制，等待中继就绪。'),
-          controlEnabled && data.control_error ? message(data.control_error, true) : null,
+          message(data.control_ready && !statusError ? '本机已就绪，已配对的 Mac 可直接连接。' : '正在连接中继…'),
+          data.control_error ? message(data.control_error, true) : null,
           h('label', { style: S.row }, '允许从服务器网页访问本机',
             h('input', { type: 'checkbox', role: 'switch', checked: portalEnabled, disabled: portalDisabled, onChange: (event) => setPortalControl(event.target.checked === true) })),
-          h('p', { style: S.meta }, '须先允许远程控制，默认关闭。重启 DSH 或关闭远程控制后需重新开启。更改此设置会断开本机现有的中继连接。'),
+          h('p', { style: S.meta }, '浏览器门户默认关闭，重启 DSH 后需重新开启。更改此设置会断开当前连接。'),
         ) : null,
         googleSignedIn ? h('section', { 'aria-label': '设备配对', style: S.section },
           h('h2', { style: S.heading }, '设备配对'),
@@ -468,19 +445,19 @@ window.__ModuleLoader__.load({
           button('保存 FRP 地址', { disabled: busy || endpoint === null, onClick: saveEndpoint }),
           button('显示本机配对卡', { disabled: busy, onClick: showCard }),
           card ? field('本机配对卡', { value: card, readOnly: true, onFocus: e => e.target.select() }) : null,
-          h('p', { style: S.meta }, '首次连接时，两台 Mac 通过隔空投送等可信渠道交换配对卡。在此粘贴对方的卡，然后在对应设备旁点「导入配对卡」。'),
+          h('p', { style: S.meta }, '通过隔空投送等可信渠道交换配对卡，在对应设备旁导入。双方导入后即可用对方的 DSH 所有者权限操作，包括使用已启用的终端。'),
           field('对方配对卡', { value: peerCard, onChange: e => setPeerCard(e.target.value) }),
         ) : null,
         googleSignedIn ? h('section', { 'aria-label': '同账号设备', 'aria-busy': web.loading, style: S.section },
           h('h2', { style: S.heading }, '同账号设备'),
-          h('p', { style: S.meta }, '在线且允许远程控制的设备可在新标签页打开原生 DSH Web。'),
+          h('p', { style: S.meta }, '配对后即可打开在线设备的原生 DSH Web。'),
           !statusError && devices.length === 0 ? message('尚未发现同账号的其他设备。') : null,
           devices.length ? h('ul', { role: 'list', style: S.list }, devices.map((device) => h('li', { key: device.device_id, style: S.device },
             h('div', { style: { ...S.row, minWidth: 0 } },
               h('span', { style: S.dot(device.status === 'online'), 'aria-hidden': true }),
               h('span', { style: S.name }, deviceName(device)),
               h('span', { style: S.tag }, device.status === 'online' ? '在线' : '离线'),
-              !device.web_enabled ? h('span', { style: S.tag }, '未开放远程控制') : null,
+              !device.web_enabled ? h('span', { style: S.tag }, '远程连接未就绪') : null,
             ),
             device.route ? message(device.route === 'frp' ? '当前线路：FRP · 端到端加密' : '当前线路：Hub · 端到端加密') : null,
             button('导入配对卡', { disabled: busy || !peerCard.trim(), onClick: () => pairPeer(device, false) }),
