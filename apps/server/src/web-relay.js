@@ -250,9 +250,10 @@ export class WebRelay {
       }
       return sendJson(res, 200, { closed: true });
     }
-    if (!hasKeys(body, 'device_id', 'authority', 'grant_hash')) throw new HttpError(400, 'invalid_body');
+    const paired = body?.paired === true;
+    if (!hasKeys(body, 'device_id', 'authority', 'grant_hash', ...(paired ? ['paired'] : []))) throw new HttpError(400, 'invalid_body');
     validateLeaseFields(body.device_id, body.authority, body.grant_hash);
-    return sendJson(res, 200, this.#openLease(identity, body.device_id, body.authority, body.grant_hash));
+    return sendJson(res, 200, this.#openLease(identity, body.device_id, body.authority, body.grant_hash, paired));
   }
 
   // Internal only: the portal authenticates the subject and owns the ephemeral
@@ -312,13 +313,14 @@ export class WebRelay {
     return this.sockets.size + this.#portalViewers.size >= MAX_SOCKETS;
   }
 
-  #openLease(viewer, deviceId, authority, grantHash) {
+  #openLease(viewer, deviceId, authority, grantHash, paired = false) {
     if ((!viewer.portal && deviceId === viewer.device_id) || this.db.findGoogleSubject(deviceId) !== viewer.subject_hash) {
       throw new HttpError(404, 'device_not_found');
     }
     const host = this.#activeHost(deviceId, viewer.subject_hash, viewer.portal);
     if (!host || (viewer.portal && !this.db.listGoogleDevices(viewer.subject_hash, '').some((row) =>
       row.device_id === deviceId && row.status === 'online'))) throw new HttpError(409, 'web_not_enabled');
+    if (!viewer.portal && Boolean(host.conn.paired) !== paired) throw new HttpError(409, 'paired_plugin_required');
     let viewerLeases = 0;
     for (const lease of this.leases.values()) {
       if (this.#liveLease(lease) && lease.viewer.portal === viewer.portal && lease.viewer.device_id === viewer.device_id) {
@@ -344,7 +346,12 @@ export class WebRelay {
     lease.timer = after(this.leaseTtlMs, () => this.#closeLease(lease, 'lease_expired'));
     this.leases.set(lease.id, lease);
     host.leases.add(lease);
-    return { lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt, ...(host.conn.mux && { mux: true }) };
+    if (paired && !host.conn.send({ type: 'paired_lease', lease_id: lease.id, viewer_id: viewer.device_id,
+      authority, grant_hash: grantHash, expires_at: lease.expiresAt })) {
+      this.#closeLease(lease, 'host_closed');
+      throw new HttpError(503, 'host_closed');
+    }
+    return { ...(paired && { paired: true }), lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt, ...(host.conn.mux && { mux: true }) };
   }
 
   handleUpgrade(req, socket, head) {
@@ -394,11 +401,13 @@ export class WebRelay {
     const mode = message?.type;
     const portalAccess = mode === 'host' && message.portal_access === true;
     const mux = message?.mux === true;
+    const paired = mode === 'host' && mux && message.paired === true;
     if (typeof mode !== 'string' || !Object.hasOwn(fields, mode) || !hasKeys(message, 'type', 'token', fields[mode],
-      ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []))) {
+      ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []), ...(paired ? ['paired'] : []))) {
       return conn.close(1008, 'invalid_auth');
     }
     conn.mux = mux;
+    conn.paired = paired;
     let identity;
     try {
       identity = this.#authorize(message.token);
@@ -487,7 +496,7 @@ export class WebRelay {
     lease.streams.add(stream);
     host.streams += 1;
     this.pending.set(stream.id, stream);
-    if (!host.conn.send({ type: 'incoming', connection_id: stream.id, lease_id: lease.id,
+    if (!host.conn.send({ type: 'incoming', ...(host.conn.paired && lease.viewer.portal && { portal: true }), connection_id: stream.id, lease_id: lease.id,
       authority: lease.authority, ...(conn.mux && { mux: true }), grant_hash: lease.grantHash, expires_at: lease.expiresAt })) {
       host.conn.close(1008, 'backpressure');
     }
@@ -576,6 +585,9 @@ export class WebRelay {
   #closeLease(lease, reason) {
     if (lease.closed) return;
     lease.closed = true;
+    if (lease.host.conn.paired && !lease.viewer.portal && !lease.host.conn.closed) {
+      if (!lease.host.conn.send({ type: 'paired_close', lease_id: lease.id })) lease.host.conn.close(1008, 'backpressure');
+    }
     clearTimeout(lease.timer);
     this.leases.delete(lease.id);
     lease.host.leases.delete(lease);

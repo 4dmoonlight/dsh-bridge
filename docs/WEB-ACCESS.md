@@ -1,24 +1,17 @@
 # Open remote DSH Web with Google
 
-The Cross-device plugin lists devices that use the same verified Google account
-on the same Hub. There is no Web pairing code and no per-device public address.
+1. Update the Hub and both Cross-device plugins. Sign into the same Hub with the same Google account on each Mac. Google identifies devices eligible for pairing.
+2. To use FRP, set **本机 FRP 公网地址** on each Mac that will host views, for example `frp.example.com:6002`. Choose a distinct allowed TCP port for each Bridge and each mobile plugin. Save before exchanging cards. An empty address selects the encrypted Hub route.
+3. On each Mac, click **显示本机配对卡**. Exchange the two public cards over a trusted channel such as AirDrop. Paste the other Mac’s card into **对方配对卡** and click **导入配对卡** beside its Google-discovered device. This pins each device’s certificate locally. A card includes its Hub, device ID, certificate fingerprint and optional FRP address. After changing the FRP address, reimport that Mac’s card.
+4. On the target Mac, enable **允许远程控制本机**. On the viewing Mac, click **打开 Web**. The device row shows the active FRP or Hub route. Remote access starts off after each restart. **解除配对** removes a stored fingerprint and closes active views.
 
-1. Update the Hub and the plugin on both devices. Run DSH Web as normal on both;
-   keep the target listener on loopback.
-2. Open **跨设备 → 使用 Google 登录** on both devices with the same account.
-   If prompted, enter the **Hub** URL, not a URL for the other DSH.
-3. On the device you want to control, open its local DSH page and enable
-   **允许远程控制本机**. It starts off on every DSH restart. The target uses an outbound connection;
-   no DNS setup, certificate, port forwarding, or VPN is needed for either Mac.
-4. From the other device, click **打开 Web** next to the target. The new tab opens
-   the target's DSH Web, including its sessions and plugins, not its desktop.
+### FRP setup
 
-Use a Hub you trust. The Hub authenticates device identity and routes encrypted
-traffic. Deploy it behind HTTPS with WebSocket upgrades for
-`/api/v1/web/relay`. Production does not accept plaintext Hub connections. Both Macs
-must be awake and running DSH for control. The plugin uses the installed DSH
-Web authentication service on the target; its native owner credential never
-crosses the Hub and is not exposed to the viewing browser.
+With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed under `~/.config/dsh-bridge-frp/`, enter its server hostname and a free **proxy** port in the panel. Keep the mobile plugin’s own proxy port reserved. The server must allow the Bridge port in frps and the firewall. Its control port (typically 7000) is separate. The plugin starts a dedicated outbound frpc when hosting is enabled, using the existing token file and trusted server certificate. It looks for a cached mobile-plugin frpc or a binary on PATH. Set `DSH_BRIDGE_FRPC_BIN` to select an absolute executable path.
+
+For an independently managed frpc, set `DSH_BRIDGE_FRPC_MODE=external` and map your public TCP port to `127.0.0.1:51988` on the target. `DSH_BRIDGE_FRP_LOCAL_PORT` overrides this loopback port when multiple DSH profiles share a Mac. Forward only to the Bridge listener. The listener checks the active Google lease and paired device certificate before admitting any HTTP/2 streams. The raw DSH Web port and native credentials stay local.
+
+The Hub must be online for authorization on both paths. FRP is tried first for each new carrier, with a bounded handshake. If unreachable, the plugins establish the same mutually authenticated TLS 1.3 session over the Hub relay. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
 
 ## Browser-only entry (optional)
 
@@ -119,18 +112,15 @@ with Google without resetting their identity or legacy sync settings.
 
 ## Access and revocation
 
-- The switch grants the other devices on the same Google account **DSH owner
+- The switch grants locally paired devices on the same Google account **DSH owner
   access** while it is on. This includes actions DSH itself allows, such as
   running Agent turns and using enabled terminals. It is not OS screen sharing.
 - Turning the switch off from the target's local DSH immediately closes its
   active relay sockets and prevents reconnection with an old lease. It cannot
   undo actions already taken or revoke other independent DSH access paths.
-  If another device is lost, turn off remote control on each target. Existing
+  If another device is lost, remove its pairing on each target. Existing
   Web credentials are persistent, and legacy unpairing is not device revocation.
-- The outbound WSS connections to the Hub carry TLS encrypted browser traffic.
-  The viewer pins the server certificate identity provided by the trusted Hub.
-  The Hub can observe device identities, connection metadata and traffic sizes;
-  trust it to report authorization and certificate bindings correctly.
+- The two plugins pin each other’s certificate independently of the Hub. The Hub can observe device identities and lease metadata. A forwarding service can see traffic timing and size. Device private keys reside in 0600 files in `~/.dsh/cross-device/`. Replacing a device key requires a fresh exchange on the two Macs. To rotate an expiring certificate, stop DSH, move the relevant `web-cert-*.json` to a protected backup, restart DSH, and remove and reimport that device’s card on its peers. Certificates are valid for one year.
 - The viewing browser uses a fresh local hostname per session to keep cookies
   separate from its own DSH and other local services. Native DSH logins stay
   separate. The target runs

@@ -18,7 +18,7 @@ const googleAuthorization = googleEndpoint + '?' + new URLSearchParams({
   redirect_uri: 'https://hub.example/api/v1/web/google/callback', state: 'opaque-oauth-state'.padEnd(43, 's'),
   nonce: 'n'.repeat(43), code_challenge: 'c'.repeat(43), code_challenge_method: 'S256',
 })
-const peer = { device_id: 'peer', device_name: '远程设备', status: 'online', web_enabled: true }
+const peer = { paired: true, device_id: 'peer', device_name: '远程设备', status: 'online', web_enabled: true }
 const status = (overrides = {}) => ({
   hub_url: 'https://hub.example/', joined: true, login_provider: 'google', web_error: null,
   remote_control_enabled: false, control_ready: false, devices: [peer], ...overrides,
@@ -95,13 +95,13 @@ function mount(t, route, options = {}) {
     assert.equal(timers.size, 0)
     assert.equal(listeners.size, 0)
     for (const { url, path, init, body } of requests) {
-      assert.match(url, /^\/api\/cross-device\/web\/(?:status|control|portal-control|open|google\/start)$/)
+      assert.match(url, /^\/api\/cross-device\/web\/(?:status|control|portal-control|open|google\/start|pair\/(?:peer|card|frp))$/)
       assert.equal(init.headers['x-cross-device'], '1')
       assert.equal(init.mode, 'same-origin')
       assert.equal(init.credentials, 'same-origin')
       assert.equal(init.redirect, 'error')
       assert.equal(init.cache, 'no-store')
-      assert.equal(init.referrerPolicy, [googleStart, '/web/control', portalControl].includes(path) ? 'origin' : undefined)
+      assert.equal(init.referrerPolicy, ([googleStart, '/web/control', portalControl].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
       assert.equal(init.headers.authorization, undefined)
       if (init.method === 'POST') {
         assert.equal(init.headers['content-type'], 'application/json')
@@ -154,7 +154,7 @@ test('shows only same-account Web presence and handles polling, focus, and retry
   }))
   let tree = await panel.settle()
   assert.doesNotMatch(JSON.stringify(tree), /hidden-/)
-  assert.deepEqual(nodes(tree, 'li').map((row) => text(row).split('打开 Web')[0]), ['远程设备在线', '离线设备离线', '未开设备在线未开放远程控制'])
+  assert.deepEqual(nodes(tree, 'li').map((row) => text(row.children[0])), ['远程设备在线', '离线设备离线', '未开设备在线未开放远程控制'])
   assert.deepEqual(nodes(tree, 'li').map((row) => button(row, '打开 Web').props.disabled), [false, true, true])
   for (const row of nodes(tree, 'li').slice(1)) button(row, '打开 Web').props.onClick()
   assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
@@ -450,7 +450,7 @@ test('defaults control to off and confirms native owner access only when enablin
   assert.equal(control(tree).props.checked, false)
   assert.equal(control(tree).props.disabled, false)
   assert.match(text(tree), /远程控制已关闭/)
-  assert.doesNotMatch(text(tree), /Web 邀请码|本机 DSH Web HTTPS 地址|解除配对/)
+  assert.doesNotMatch(text(tree), /Web 邀请码|本机 DSH Web HTTPS 地址/)
   assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
   toggle(tree, true)
   assert.equal(confirmations, 1)
@@ -650,4 +650,29 @@ test('shows no pairing codes or legacy enrollment controls', async (t) => {
   assert.doesNotMatch(text(tree), /配对码|邀请码|会话同步配对/)
   assert.equal(nodes(tree, 'details').length, 0)
   assert.ok(panel.requests.every((req) => req.path === '/web/status'))
+})
+
+test('Google peer stays disabled until its card is imported and the active route is visible', async t => {
+  let paired = false
+  const panel = mount(t, ({ path, body }) => {
+    if (path === '/web/pair/card') return { card: 'public-device-card' }
+    if (path === '/web/pair/peer') {
+      assert.deepEqual(body, { device_id: peer.device_id, card: 'trusted-peer-card' })
+      paired = true
+      return { ok: true }
+    }
+    return status({ devices: [{ ...peer, paired, route: paired ? 'frp' : undefined }] })
+  })
+  panel.render()
+  let tree = await panel.settle()
+  assert.equal(open(tree).props.disabled, true)
+  button(tree, '显示本机配对卡').props.onClick()
+  tree = await panel.settle()
+  assert.equal(input(tree, '本机配对卡').props.value, 'public-device-card')
+  change(tree, '对方配对卡', 'trusted-peer-card')
+  tree = panel.render()
+  button(tree, '导入配对卡').props.onClick()
+  tree = await panel.settle()
+  assert.equal(open(tree).props.disabled, false)
+  assert.match(text(tree), /当前线路：FRP/)
 })

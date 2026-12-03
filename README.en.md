@@ -32,7 +32,7 @@ but swaps in plain HTTP with a long-poll and actually persists the snapshot:
 - clients still see the last snapshot while the Mac is asleep;
 - about 2.2k lines of implementation (900 server, 1.3k Mac), no build chain (zero-dependency server, one SwiftPM package).
 
-The cost: the hub holds plaintext sessions, single-tenant, no E2E — see
+The cost: the single-tenant hub holds plaintext offline session snapshots — see
 [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Quickstart
@@ -62,11 +62,7 @@ GUI: `~/.local/bin/dsh-bridge ui`.
 
 ## Open remote DSH in the browser
 
-Update the Hub and the plugin on both computers, then sign into Cross-device
-with the same Google account. Turn on remote control on the target: it is off
-by default. Click the target device to open its DSH Web, with its own plugins,
-sidebar and sessions. There is no per-device HTTPS address, Web pairing code,
-or desktop mirror. See [Google sign-in and Web setup](docs/WEB-ACCESS.md).
+Update the Hub and both Mac plugins, sign in with the same Google account and exchange public pairing cards. Enable remote control on the target to open its native DSH Web from the other Mac. The plugins authenticate each other with locally pinned certificates. A configured FRP route takes priority, with end-to-end encrypted Hub fallback. See [pairing and FRP setup](docs/WEB-ACCESS.md).
 
 An optional Hub portal lets a phone or another computer connect with Google
 using only a browser. The target must opt in separately, and the server can
@@ -123,14 +119,14 @@ python3 -B -m unittest discover -s scripts -p 'test_*.py'  # release selection, 
 swift test --package-path apps/ios  # iOS session reading (on macOS)
 bash scripts/e2e.sh           # native client live and stored paths
 node scripts/e2e-web.mjs           # requires the dsh CLI; two local profiles, simulated Google and relay
+node scripts/e2e-web.mjs --managed-frp  # real frps/frpc, routing and failover
 node scripts/e2e-web.mjs --portal  # browser-only, native WebSocket and revocation
 ```
 
 ## Limits
 
 - Legacy session sync does not transfer terminals, files, attachments or model
-  settings. Remote DSH Web uses the capabilities DSH provides; Web traffic
-  goes through the Hub encrypted.
+  settings. Remote DSH Web uses the capabilities DSH provides; paired Mac Web traffic uses end-to-end encryption over FRP or the Hub.
 - Session sync is single-tenant: every valid sync token reads every stored
   session. Web-device credentials do not grant this access.
 - Session-sync snapshots are stored in plaintext (2000 messages

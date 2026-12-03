@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { connectRelayStream, relayClientTls } from '../lib/relay-transport.js'
+import { pairingCard } from '../lib/device-pair.js'
 import { registerWebAccess } from '../lib/web-access.js'
 
 const hub = 'https://hub.fixture.test'
@@ -14,7 +18,9 @@ const incoming = (connectionId) => ({
   authority, grant_hash: 'A'.repeat(43), expires_at: Date.now() + 60_000,
 })
 
-function fixture(t, loginProvider = 'google') {
+function fixture(t, loginProvider = 'google', pairWrites = false) {
+  const directory = mkdtempSync(join(tmpdir(), 'bridge-test-cert-'))
+  t.after(() => rmSync(directory, { force: true, recursive: true }))
   const handlers = new Map()
   const wire = []
   const frames = new EventEmitter()
@@ -77,8 +83,8 @@ function fixture(t, loginProvider = 'google') {
         protocol: 'http:', port: 3080, getOrigin: () => local,
         register({ path, handler }) { handlers.set(path, handler); return () => handlers.delete(path) },
       } },
-      getConfig: () => config,
-      saveIdentity() { assert.fail('control permission must not persist') },
+      getConfig: () => config, stateDirectory: directory,
+      saveIdentity(identity) { assert.ok(pairWrites, 'control permission must not persist'); config.web = identity },
       json,
       readBody: async req => req.body,
       guard(req, res, opts) {
@@ -148,7 +154,7 @@ function linkedStream(bridge, ordinal, abort) {
 }
 
 async function enter(bridge, registration, ordinal, abort) {
-  registration.socket.receive(incoming((ordinal + 1).toString().repeat(32)))
+  registration.socket.receive({ ...incoming((ordinal + 1).toString().repeat(32)), portal: true })
   const stream = await linkedStream(bridge, ordinal, abort)
   const socket = await relayClientTls(stream, registration.frame.fingerprint)
   const reply = once(socket, 'data', { signal: AbortSignal.timeout(3000) })
@@ -199,15 +205,18 @@ test('portal control rotates the wire registration and kills live and pending lo
   const normal = await bridge.sent('host')
   const { fingerprint, ...initial } = normal.frame
   assert.match(fingerprint, /^[a-f0-9]{64}$/)
-  assert.deepEqual(initial, { type: 'host', token, mux: true })
+  assert.deepEqual(initial, { type: 'host', token, mux: true, paired: true })
   await assertStatus(bridge, true, false)
 
-  const original = await enter(bridge, normal, 0, viewer)
+  normal.socket.receive({ ...incoming('A'.repeat(32)), portal: true })
+  const denied = await bridge.sent('join', 0)
+  denied.socket.receive({ type: 'connected' })
+  await new Promise(setImmediate)
+  assert.equal(denied.socket.readyState, 3, 'portal tag cannot bypass the local sharing switch')
   assert.deepEqual(await bridge.call('portal-control', enable), ok)
   assert.equal(normal.socket.readyState, 3)
-  assert.equal(original.join.socket.readyState, 3)
   const portal = await bridge.sent('host', 1)
-  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true, mux: true })
+  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true, mux: true, paired: true })
   const active = await enter(bridge, portal, 1, viewer)
   portal.socket.receive(incoming('P'.repeat(32)))
   const pending = await bridge.sent('join', 2)
@@ -227,7 +236,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.equal(active.join.socket.readyState, 3)
   assert.equal(pending.socket.readyState, 3)
   const reset = await bridge.sent('host', 2)
-  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint, mux: true })
+  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint, mux: true, paired: true })
   finishStatus({ control_ready: true, devices: [] })
   const lateStatus = (await delayed).body
   assert.equal(lateStatus.portal_access_enabled, false, 'slow status reflects current local consent')
@@ -274,4 +283,23 @@ test('first ciphertext arriving with the connected notification survives rendezv
     assert.deepEqual(stream.read(), bytes)
     abort.abort()
   }
+})
+
+test('pairing is local, Google scoped and requires explicit removal before a key change', async t => {
+  const bridge = fixture(t, 'google', true)
+  const device = { device_id: 'peer', device_name: 'peer', status: 'online' }
+  const publicIdentity = { hub_url: hub, device_id: 'peer' }
+  const first = pairingCard(publicIdentity, { fingerprint: 'a'.repeat(64) })
+  const replacement = pairingCard(publicIdentity, { fingerprint: 'b'.repeat(64) })
+  const enroll = card => ({ device_id: 'peer', card })
+  assert.equal(errorCode(await bridge.call('pair/card', {}, { origin: hub })), 'local_control_only')
+  assert.equal(errorCode(await bridge.call('pair/peer', enroll(first), { address: '192.0.2.1' })), 'local_control_only')
+  assert.equal(errorCode(await bridge.call('pair/peer', enroll(first))), 'device_not_found')
+  bridge.setDevices(() => ({ devices: [device] }))
+  assert.deepEqual(await bridge.call('pair/peer', enroll(first)), ok)
+  assert.equal((await bridge.call('status')).body.devices[0].paired, true)
+  assert.equal(errorCode(await bridge.call('pair/peer', enroll(replacement))), 'peer_key_changed')
+  assert.deepEqual(await bridge.call('pair/peer', { device_id: 'peer', remove: true }), ok)
+  assert.equal((await bridge.call('status')).body.devices[0].paired, false)
+  assert.deepEqual(await bridge.call('pair/peer', enroll(replacement)), ok)
 })

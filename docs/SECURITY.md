@@ -5,7 +5,7 @@
 A **single-tenant hub** for one operator: it stores session text in plaintext on
 the hub host and authenticates everything with bearer tokens. It is designed for
 loopback, a private network, or a TLS reverse proxy you control. It is **not**
-multi-tenant and it is **not** end-to-end encrypted.
+multi-tenant. Offline session snapshots are readable by the Hub. Paired Mac Web access uses end-to-end encryption as described below.
 
 ## Threat model
 
@@ -19,11 +19,7 @@ multi-tenant and it is **not** end-to-end encrypted.
 
 ## Deliberate non-goals (for now)
 
-- **No end-to-end encryption.** `ds-harness-remote` keeps only Noise ciphertext on
-  the server; this repo stores readable snapshots. Adding Noise IK (or the
-  mobile plugin's HKDF/AES-GCM pairing scheme) is the main roadmap item before
-  any public deployment.
-- **No end-to-end encryption between devices.** The hub sees plaintext.
+- **Plaintext offline snapshots.** The session-sync service stores readable snapshots on the Hub.
 - **No per-device read scoping for session sync.** Every session-sync credential
   can read every stored session; isolation is by device ownership of *writes*.
   Web-device credentials do not authenticate to session sync.
@@ -62,11 +58,7 @@ multi-tenant and it is **not** end-to-end encrypted.
   invitation or a claimed email. The target only accepts new relay streams while
   its opt-in is active and destroys all of them when disabled or disconnected.
 - The viewing browser connects to a temporary loopback port and a fresh
-  per-view hostname under .localhost for browser cookie isolation. In plugin-to-plugin mode, the plugins
-  communicate over TLS inside outbound relay WebSockets. The Hub sees identity
-  and routing metadata and vouches for the target certificate fingerprint; it
-  does not receive the browser entry proof, DSH cookies or plaintext page traffic
-  in normal operation. The Hub itself is part of the trusted control plane.
+  per-view hostname under .localhost for browser cookie isolation. For paired Mac access the plugins use TLS 1.3 with mutual certificate pinning. The pins come from locally imported device cards. Native DSH cookies and browser content stay inside the device channel. Google identity and short-lived leases govern admission. FRP and Hub relay operators can still observe metadata and disrupt availability. Enabling the separate browser portal grants the Hub access as described below.
 - The plugin requires same-origin DSH owner admission and local loopback for the
   control switch. The relay gates every browser request, forwards only to the
   target's fixed DSH listener and blocks the target's Cross-device settings

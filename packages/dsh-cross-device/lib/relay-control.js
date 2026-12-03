@@ -3,6 +3,8 @@ import { setMaxListeners } from 'node:events'
 import { createServer } from 'node:net'
 import { connectRelayStream, createRelayCertificate, registerRelayHost, relayClientTls, relayError, relayServerTls } from './relay-transport.js'
 import { acceptMux, createMuxClient } from './relay-mux.js'
+import { startLocalFrpc } from './frp-client.js'
+import { createPairedHost, dialPaired } from './paired-transport.js'
 import { createRelayTarget } from './relay-target.js'
 
 const ID = /^[A-Za-z0-9_-]{20,100}$/
@@ -21,15 +23,18 @@ function validExpiry(expires) {
   return Number.isSafeInteger(expires) && expires > now && expires <= now + MAX_LEASE_MS + 60_000
 }
 
-function validIncoming(frame) {
-  return frame.type === 'incoming' && typeof frame.connection_id === 'string' && ID.test(frame.connection_id) &&
-    typeof frame.lease_id === 'string' && ID.test(frame.lease_id) && typeof frame.authority === 'string' &&
+function validLease(frame) {
+  return typeof frame.lease_id === 'string' && ID.test(frame.lease_id) && typeof frame.authority === 'string' &&
     /^[a-f0-9]{32}\.dsh-relay\.localhost:[1-9]\d{0,4}$/.test(frame.authority) &&
     Number(frame.authority.split(':')[1]) <= 65535 &&
     typeof frame.grant_hash === 'string' && HASH.test(frame.grant_hash) && validExpiry(frame.expires_at)
 }
 
-export function createRelayController(ctx) {
+function validIncoming(frame) {
+  return frame.type === 'incoming' && typeof frame.connection_id === 'string' && ID.test(frame.connection_id) && validLease(frame)
+}
+
+export function createRelayController(ctx, pairing) {
   let control = null
   let closed = false
   const views = new Set()
@@ -46,6 +51,7 @@ export function createRelayController(ctx) {
     current.ready = false
     current.target?.close()
     current.target = null
+    current.pairedHost = null
     const abort = current.abort
     current.abort = null
     abort?.abort()
@@ -59,6 +65,13 @@ export function createRelayController(ctx) {
       raw = await connectRelayStream(current.identity.hub, {
         type: 'join', token: current.identity.token, connection_id: frame.connection_id, ...(frame.mux === true && { mux: true }),
       }, abort.signal)
+      if (pairing && frame.portal !== true) {
+        if (frame.mux !== true || !current.pairedHost) throw relayError('paired_plugin_required')
+        await current.pairedHost.accept(raw, frame.lease_id)
+        current.incoming--
+        return
+      }
+      if (pairing && !current.portalAccess) throw relayError('portal_not_enabled')
       socket = await relayServerTls(raw, certificate)
       if (control !== current || abort.signal.aborted || !current.target) throw relayError('relay_closed')
       if (frame.mux === true) {
@@ -100,17 +113,40 @@ export function createRelayController(ctx) {
     }
     try {
       ensureLoopback()
-      const certificate = await (current.certificate ??= createRelayCertificate().catch(error => {
+      const certificate = await (current.certificate ??= (pairing ? pairing.certificate(current.identity) : createRelayCertificate()).catch(error => {
         current.certificate = null
         throw error
       }))
       if (control !== current || abort.signal.aborted) return
       current.target = createRelayTarget(ctx)
       current.error = null
+      if (pairing) {
+        current.pairedHost = createPairedHost({ certificate, peer: pairing.peer, target: current.target, signal: abort.signal })
+        const endpoint = pairing.frpEndpoint()
+        if (endpoint) {
+          try {
+            const port = await current.pairedHost.listen(pairing.localPort)
+            await startLocalFrpc({ endpoint, port, deviceId: current.identity.deviceId, signal: abort.signal,
+              onError: () => { current.error = 'frp_client_unavailable' } })
+          } catch (err) {
+            current.error = ['frp_mobile_port_in_use', 'frp_client_unavailable'].includes(err.message) ? err.message : 'frp_listener_unavailable'
+          }
+          if (control !== current || abort.signal.aborted) return
+        }
+      }
       await registerRelayHost(current.identity.hub, current.identity.token, certificate.fingerprint, {
-        portalAccess: current.portalAccess,
+        portalAccess: current.portalAccess, paired: Boolean(pairing),
         signal: abort.signal,
         onFrame(frame) {
+          if (control !== current || abort.signal.aborted) return
+          if (pairing && frame.type === 'paired_lease' && validLease(frame) && typeof frame.viewer_id === 'string') {
+            current.pairedHost.add(frame)
+            return
+          }
+          if (pairing && frame.type === 'paired_close' && ID.test(frame.lease_id)) {
+            current.pairedHost.closeLease(frame.lease_id)
+            return
+          }
           if (!validIncoming(frame)) throw relayError('relay_protocol_error')
           void acceptIncoming(current, abort, certificate, frame)
         },
@@ -160,6 +196,8 @@ export function createRelayController(ctx) {
 
   async function open(identity, deviceId, requestLease, closeLease) {
     if (closed) throw relayError('relay_closed')
+    const peer = pairing?.peer(deviceId)
+    if (pairing && !peer) throw relayError('device_not_paired', 403)
     if (views.size >= MAX_VIEWS) {
       const idle = [...views].find(view => view.isIdle())
       if (!idle) throw relayError('relay_view_limit', 429)
@@ -240,6 +278,7 @@ export function createRelayController(ctx) {
       for (const socket of sockets) socket.destroy()
       return lease ? closeLease({ lease_id: lease.lease_id }).catch(() => {}) : undefined
     }
+    release.deviceId = deviceId
     release.isIdle = () => Boolean(lease) && sockets.size === 0
     views.add(release)
     try {
@@ -252,7 +291,8 @@ export function createRelayController(ctx) {
       const authority = randomBytes(16).toString('hex') + '.dsh-relay.localhost:' + port
       const grant = randomBytes(32)
       const hash = createHash('sha256').update(grant).digest('base64url')
-      const info = await requestLease({ device_id: deviceId, authority, grant_hash: hash })
+      const certificate = pairing && await pairing.certificate(identity)
+      const info = await requestLease({ device_id: deviceId, authority, grant_hash: hash, ...(pairing && { paired: true }) })
       if ((closed || destroyed) && typeof info?.lease_id === 'string' && ID.test(info.lease_id)) {
         void closeLease({ lease_id: info.lease_id }).catch(() => {})
         throw relayError('relay_closed')
@@ -261,13 +301,25 @@ export function createRelayController(ctx) {
           typeof info.fingerprint !== 'string' || !FINGERPRINT.test(info.fingerprint) || !validExpiry(info.expires_at)) {
         throw relayError('invalid_hub_response')
       }
-      lease = { ...info, expires_at: Math.min(info.expires_at, Date.now() + MAX_LEASE_MS) }
+      lease = { ...info, authority, grant_hash: hash }
+      if (pairing && (info.paired !== true || info.mux !== true || !/^[a-zA-Z0-9_-]{32}$/.test(info.lease_id))) {
+        throw relayError('paired_plugin_required', 409)
+      }
       if (lease.mux === true) mux = createMuxClient(async signal => {
-        const raw = await connectRelayStream(identity.hub, { type: 'viewer', token: identity.token, lease_id: lease.lease_id, mux: true }, signal)
-        return relayClientTls(raw, lease.fingerprint)
+        const relay = () => connectRelayStream(identity.hub, { type: 'viewer', token: identity.token, lease_id: lease.lease_id, mux: true }, signal)
+        if (pairing) return dialPaired({ peer, certificate, lease, relay, signal,
+          onRoute(route, socket) {
+            const carrier = { route }
+            release.carrier = carrier
+            socket.once('close', () => { if (release.carrier === carrier) release.carrier = null })
+          },
+        })
+        return relayClientTls(await relay(), lease.fingerprint)
       })
-      timer = setTimeout(release, Math.max(0, lease.expires_at - Date.now()))
+      timer = setTimeout(release, Math.min(MAX_LEASE_MS, Math.max(0, lease.expires_at - Date.now())))
       timer.unref?.()
+      if (pairing) await mux.ready()
+      controller.signal.throwIfAborted()
       idleCheck()
       return { entry_url: 'http://' + authority + LOCAL_ENTRY + '#' + grant.toString('base64url') }
     } catch (err) {
@@ -278,6 +330,11 @@ export function createRelayController(ctx) {
 
   return {
     enable, disable, setPortalAccess, open,
+    route: deviceId => [...views].findLast(view => view.deviceId === deviceId && view.carrier)?.carrier.route,
+    reset() {
+      for (const release of views) release()
+      if (control) startControl(control.identity, control.portalAccess)
+    },
     enabled: () => control !== null,
     portalAccessEnabled: () => control?.portalAccess === true,
     ready: () => control?.ready === true,

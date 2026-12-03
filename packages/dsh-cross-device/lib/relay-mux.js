@@ -64,8 +64,7 @@ export function acceptMux(socket, admit) {
 export function createMuxClient(dial) {
   const lifetime = new AbortController()
   let session, opening
-  async function open(signal) {
-    signal.throwIfAborted()
+  async function ready() {
     lifetime.signal.throwIfAborted()
     if (!session || session.closed || session.destroyed) {
       opening ??= (async () => {
@@ -77,6 +76,10 @@ export function createMuxClient(dial) {
       })().finally(() => { opening = undefined })
       await opening
     }
+  }
+  async function open(signal) {
+    signal.throwIfAborted()
+    await ready()
     signal.throwIfAborted()
     lifetime.signal.throwIfAborted()
     // Register cancellation before the stream can emit anything: a signal
@@ -111,5 +114,5 @@ export function createMuxClient(dial) {
     stream.once('response', headers => { if (headers[':status'] !== 200) stream.destroy() })
     return stream
   }
-  return { open, close() { lifetime.abort(); session?.destroy() } }
+  return { ready, open, close() { lifetime.abort(); session?.destroy() } }
 }

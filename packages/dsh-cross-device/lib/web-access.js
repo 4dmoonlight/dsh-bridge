@@ -3,6 +3,10 @@ import { createHubClient } from './hub-client.js'
 import { createGoogleWebLogin, GOOGLE_HANDOFF, serveGoogleHandoff } from './google-web.js'
 import { createRelayController } from './relay-control.js'
 
+import { DEFAULT_FRP_LOCAL_PORT, frpEndpoint, loadDeviceCertificate, pairingCard, readPairingCard } from './device-pair.js'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+
 const LOCAL_API = '/api/cross-device/web'
 const HUB_API = '/api/v1/web'
 const HEARTBEAT_MS = 25_000
@@ -44,15 +48,30 @@ function identityOf(config) {
   return identity
 }
 
-export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody, guard }) {
+export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody, guard, stateDirectory = join(homedir(), '.dsh', 'cross-device') }) {
   let stopped = false
   let mutable = false
   let heartbeat = Promise.resolve()
   const disposers = []
-  const relay = createRelayController(ctx)
+  let cached
+  const pairing = {
+    localPort: Number(process.env.DSH_BRIDGE_FRP_LOCAL_PORT || DEFAULT_FRP_LOCAL_PORT),
+    frpEndpoint: () => identityOf(getConfig())?.frp_endpoint || '',
+    peer: id => identityOf(getConfig())?.paired_peers?.find(p => p.device_id === id),
+    certificate(identity) {
+      const key = JSON.stringify([identity.hub, identity.deviceId])
+      if (cached?.key !== key) {
+        const promise = loadDeviceCertificate(stateDirectory, identity.hub, identity.deviceId)
+        cached = { key, promise }
+        promise.catch(() => { if (cached?.promise === promise) cached = null })
+      }
+      return cached.promise
+    },
+  }
+  const relay = createRelayController(ctx, pairing)
 
   function relayIdentity(identity) {
-    return { hub: hubRoot(identity.hub_url), token: identity.token }
+    return { hub: hubRoot(identity.hub_url), token: identity.token, deviceId: identity.device_id }
   }
 
   function deviceName() {
@@ -120,6 +139,8 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       login_provider: identity?.login_provider === 'google' ? 'google' : null,
       hub_url: identity?.hub_url || syncHub || '',
       device_name: deviceName(),
+      frp_endpoint: identity?.frp_endpoint || '',
+      frp_local_port: pairing.localPort,
       devices: [],
     }
     const localControl = (hubReady = false) => ({
@@ -143,7 +164,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       typeof d.device_name === 'string' && (d.status === 'online' || d.status === 'offline'),
     ).map(d => ({
       device_id: d.device_id, device_name: d.device_name, status: d.status,
-      web_enabled: d.web_enabled === true,
+      web_enabled: d.web_enabled === true, paired: Boolean(pairing.peer(d.device_id)), route: relay.route(d.device_id),
     }))
     return { ...result, ...localControl(data.control_ready === true) }
   }
@@ -219,6 +240,43 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     }))
   }
 
+  register('/pair/card', 'POST', async (_body, req) => {
+    requireLocalControl(req)
+    const identity = requireGoogleIdentity()
+    return { card: pairingCard(identity, await pairing.certificate(relayIdentity(identity))) }
+  })
+  register('/pair/frp', 'POST', (body, req) => {
+    requireLocalControl(req)
+    const identity = requireGoogleIdentity()
+    const endpoint = frpEndpoint(body.endpoint)
+    if (endpoint && (!Number.isInteger(pairing.localPort) || pairing.localPort < 1024 || pairing.localPort > 65535)) {
+      throw failure('invalid_frp_endpoint')
+    }
+    if (identity.frp_endpoint !== endpoint) {
+      saveIdentity({ ...identity, frp_endpoint: endpoint })
+      relay.reset()
+    }
+    return { ok: true }
+  }, true)
+  register('/pair/peer', 'POST', async (body, req) => {
+    requireLocalControl(req)
+    const identity = requireGoogleIdentity()
+    const id = body.device_id
+    if (typeof id !== 'string' || !DEVICE_ID.test(id) || id === identity.device_id) throw failure('invalid_device_id')
+    const peers = (identity.paired_peers || []).filter(p => p.device_id !== id)
+    if (body.remove !== true) {
+      const next = readPairingCard(body.card, identity.hub_url, id)
+      const known = pairing.peer(id)
+      if (known && known.fingerprint !== next.fingerprint) throw failure('peer_key_changed', 409)
+      if (peers.length >= 128) throw failure('pair_limit', 409)
+      const rows = await forDevice(identity, 'GET', '/relay/devices')
+      if (!rows?.devices?.some(row => row.device_id === id)) throw failure('device_not_found', 404)
+      peers.push(next)
+    }
+    saveIdentity({ ...identity, paired_peers: peers })
+    relay.reset()
+    return { ok: true }
+  }, true)
   register('/status', 'GET', status)
   register('/control', 'POST', setControl)
   register('/portal-control', 'POST', setPortalControl)

@@ -71,6 +71,16 @@ window.__ModuleLoader__.load({
       web_not_joined: '请先使用 Google 登录。',
       google_binding_required: '请先使用 Google 登录。',
       not_paired: '无法访问此设备，请确认双方使用同一个 Google 账号登录。',
+      invalid_pairing_card: '配对卡与当前设备或中继不匹配，请在对方 Mac 上重新获取。',
+      pair_handshake_failed: '对端未接受设备认证。请确认双方均已导入对方的配对卡。',
+      relay_bad_certificate: '对端证书与本机配对记录不一致或已过期。请在对方 Mac 核实身份。',
+      device_not_paired: '请先在两台 Mac 上交换并导入对方的配对卡。',
+      paired_plugin_required: '请更新 Hub 和对方的跨设备插件，再进行配对。',
+      peer_key_changed: '设备指纹已变更。请在对方 Mac 上核实，解除旧配对后再导入新卡。',
+      invalid_frp_endpoint: '请填写 FRP 主机名和代理端口，例如 frp.example.com:6002。',
+      frp_mobile_port_in_use: '此端口已分配给手机插件，请为 Bridge 选择另一个代理端口。',
+      frp_client_unavailable: 'FRP 客户端尚未就绪，仍可通过加密中继连接。',
+      frp_listener_unavailable: 'FRP 回环端口不可用，已启用加密中继备用线路。',
       device_offline: '对方设备已离线。',
       web_not_enabled: '对方设备未允许远程控制。',
     }
@@ -92,7 +102,7 @@ window.__ModuleLoader__.load({
         body: post ? JSON.stringify(payload) : undefined,
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
         // These routes require the real browser Origin even under a no-referrer document policy.
-        ...([GOOGLE_START_PATH, CONTROL_PATH, PORTAL_CONTROL_PATH].includes(route) ? { referrerPolicy: 'origin' } : null),
+        ...(([GOOGLE_START_PATH, CONTROL_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/')) ? { referrerPolicy: 'origin' } : null),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) {
@@ -163,9 +173,11 @@ window.__ModuleLoader__.load({
         portal_access_enabled: google && data.remote_control_enabled === true && data.portal_access_enabled === true,
         control_ready: google && data.control_ready === true,
         control_error: typeof data.control_error === 'string' && data.control_error ? errorMessage({ message: data.control_error }) : '',
+        frp_endpoint: typeof data.frp_endpoint === 'string' ? data.frp_endpoint : '',
+        frp_local_port: data.frp_local_port || 51988,
         devices: google ? data.devices.filter((dev) => dev && typeof dev.device_id === 'string' && dev.device_id &&
           (dev.status === 'online' || dev.status === 'offline') && typeof dev.web_enabled === 'boolean')
-          .map(({ device_id, device_name, status, web_enabled }) => ({ device_id, device_name, status, web_enabled })) : [],
+          .map(({ device_id, device_name, status, web_enabled, paired, route }) => ({ device_id, device_name, status, web_enabled, paired: paired === true, route })) : [],
       }
     }
 
@@ -286,11 +298,14 @@ window.__ModuleLoader__.load({
     }
 
     function deviceName(device) { return typeof device.device_name === 'string' && device.device_name ? device.device_name : '未命名设备' }
-    function ready(device) { return device.status === 'online' && device.web_enabled === true }
+    function ready(device) { return device.status === 'online' && device.web_enabled === true && device.paired }
 
     function DevicesPanel() {
       const { web, busy, feedback, refresh, run, updateWeb, clearFeedback } = usePanelRequests()
       const [hub, setHub] = useState('')
+      const [card, setCard] = useState('')
+      const [peerCard, setPeerCard] = useState('')
+      const [endpoint, setEndpoint] = useState(null)
       const data = web.value
       const googleSignedIn = data?.login_provider === 'google'
       const statusError = web.error || data?.web_error || ''
@@ -311,7 +326,7 @@ window.__ModuleLoader__.load({
 
       function setControl(enabled) {
         if (controlDisabled || enabled === controlEnabled) return
-        if (enabled && !window.confirm('开启后，使用同一 Google 账号登录的设备可作为本机 DSH 的所有者使用原生 DSH（包括 DSH 终端）。这不是屏幕共享。确定开启吗？')) return
+        if (enabled && !window.confirm('开启后，同一 Google 账号下与本机交换过配对卡的设备可作为本机 DSH 的所有者使用原生 DSH（包括 DSH 终端）。这不是屏幕共享。确定开启吗？')) return
         void run('web', async ({ controller }) => {
           const result = await request(CONTROL_PATH, controller.signal, { enabled })
           return () => {
@@ -357,6 +372,28 @@ window.__ModuleLoader__.load({
             action.tab = null // Leave the sign-in tab to the user. Check only local status.
             return { text: '请在新标签页完成 Google 登录，再返回这里。登录状态会自动刷新。', hub: googleHub }
           }
+        })
+      }
+
+      function showCard() {
+        void run('web', async ({ controller }) => {
+          const result = await request('/web/pair/card', controller.signal, {})
+          return () => { setCard(result.card); return { text: '请在另一台 Mac 导入这张配对卡。' } }
+        })
+      }
+
+      function pairPeer(device, remove) {
+        if (remove && !window.confirm('解除与这台 Mac 的配对并断开现有连接？')) return
+        void run('web', async ({ controller }) => {
+          requireOk(await request('/web/pair/peer', controller.signal, { device_id: device.device_id, ...(remove ? { remove } : { card: peerCard.trim() }) }))
+          return () => { setPeerCard(''); return { text: remove ? '已解除配对。' : '已保存对方设备的公钥指纹。' } }
+        })
+      }
+
+      function saveEndpoint() {
+        void run('web', async ({ controller }) => {
+          requireOk(await request('/web/pair/frp', controller.signal, { endpoint: endpoint.trim() }))
+          return () => { setCard(''); setEndpoint(null); return { text: 'FRP 设置已保存。地址更改后，请在对方重新导入本机配对卡。' } }
         })
       }
 
@@ -418,10 +455,21 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', role: 'switch', checked: controlEnabled, disabled: controlDisabled, onChange: (event) => setControl(event.target.checked === true) })),
           h('p', { style: S.meta }, '默认关闭，重启 DSH 后需重新开启。关闭后，其他设备对本机 DSH 的中继访问会被切断。'),
           message(!controlEnabled ? '远程控制已关闭。' : data.control_ready && !statusError ? '远程控制已就绪。' : '已允许远程控制，等待中继就绪。'),
-          controlEnabled && !data.control_ready && data.control_error ? message(data.control_error, true) : null,
+          controlEnabled && data.control_error ? message(data.control_error, true) : null,
           h('label', { style: S.row }, '允许从服务器网页访问本机',
             h('input', { type: 'checkbox', role: 'switch', checked: portalEnabled, disabled: portalDisabled, onChange: (event) => setPortalControl(event.target.checked === true) })),
           h('p', { style: S.meta }, '须先允许远程控制，默认关闭。重启 DSH 或关闭远程控制后需重新开启。更改此设置会断开本机现有的中继连接。'),
+        ) : null,
+        googleSignedIn ? h('section', { 'aria-label': '设备配对', style: S.section },
+          h('h2', { style: S.heading }, '设备配对'),
+          field('本机 FRP 公网地址（可选）', { value: endpoint ?? data.frp_endpoint, placeholder: 'frp.example.com:6002',
+            onChange: e => setEndpoint(e.target.value) }),
+          h('p', { style: S.meta }, '已配置 Bridge FRP 凭据时会启动独立 frpc；手动配置时将该端口转发到 127.0.0.1:' + data.frp_local_port + '。留空时使用加密中继。'),
+          button('保存 FRP 地址', { disabled: busy || endpoint === null, onClick: saveEndpoint }),
+          button('显示本机配对卡', { disabled: busy, onClick: showCard }),
+          card ? field('本机配对卡', { value: card, readOnly: true, onFocus: e => e.target.select() }) : null,
+          h('p', { style: S.meta }, '首次连接时，两台 Mac 通过隔空投送等可信渠道交换配对卡。在此粘贴对方的卡，然后在对应设备旁点「导入配对卡」。'),
+          field('对方配对卡', { value: peerCard, onChange: e => setPeerCard(e.target.value) }),
         ) : null,
         googleSignedIn ? h('section', { 'aria-label': '同账号设备', 'aria-busy': web.loading, style: S.section },
           h('h2', { style: S.heading }, '同账号设备'),
@@ -434,6 +482,9 @@ window.__ModuleLoader__.load({
               h('span', { style: S.tag }, device.status === 'online' ? '在线' : '离线'),
               !device.web_enabled ? h('span', { style: S.tag }, '未开放远程控制') : null,
             ),
+            device.route ? message(device.route === 'frp' ? '当前线路：FRP · 端到端加密' : '当前线路：Hub · 端到端加密') : null,
+            button('导入配对卡', { disabled: busy || !peerCard.trim(), onClick: () => pairPeer(device, false) }),
+            device.paired ? button('解除配对', { disabled: busy, onClick: () => pairPeer(device, true) }) : null,
             button('打开 Web', { disabled: webDisabled || !ready(device), 'aria-label': '在新标签页打开 ' + deviceName(device) + ' 的 DSH Web', onClick: () => openDevice(device) }),
           ))) : null,
         ) : null,

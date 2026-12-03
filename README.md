@@ -15,7 +15,7 @@ Mac (dsh-bridge)  ──push──►  中转服务器 (hub)  ◄──list/read
 参考了两个成熟实现，但只取最小可用的一刀：
 
 - [ds-harness-remote](https://github.com/liguobao/ds-harness-remote)：WebSocket 控制面 + 盲转发 + Noise 端到端加密，服务端**从不存会话内容**；功能全，但体量大。
-- [dsh-mobile-plugin](https://github.com/WNUO/dsh-mobile-plugin)：手机端插件，宿主主动外拨 WSS 隧道，帧编码 + 二维码配对。
+- [dsh-mobile-plugin](https://github.com/WNLUO/dsh-mobile-plugin)：手机端插件，宿主主动外拨 WSS 隧道，帧编码 + 二维码配对。
 
 本项目保留它们的核心形态（**宿主主动外拨、设备身份随请求携带、服务端单调 revision、live/stored 明确区分**），但换成零依赖 HTTP + long-poll，并把“会话快照”真正落盘，因此：
 
@@ -23,7 +23,7 @@ Mac (dsh-bridge)  ──push──►  中转服务器 (hub)  ◄──list/read
 - 客户端在 Mac 睡眠时也能读到上一次的快照；
 - 约 2.2k 行实现（服务端 900 行、Mac 端 1.3k 行），没有构建链（服务端零依赖，Mac 端一个 SwiftPM 包）。
 
-代价是服务端持有**明文会话**、单租户、无端到端加密——见 [docs/SECURITY.md](docs/SECURITY.md)。
+离线会话同步使用单租户存储，服务端持有**明文会话副本**——见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ## 快速开始
 
@@ -49,7 +49,7 @@ cd dsh-bridge
 
 ## 在浏览器打开远端 DSH
 
-更新 Hub 和两台电脑的插件后，在「跨设备」用同一个 Google 账号登录。在被控电脑开启「允许远程控制本机」后，就能从另一台一键打开实际运行的 DSH Web。开关默认关闭，不需要分别配置 HTTPS 地址或 Web 配对码，不镜像屏幕。见 [Google 登录和远端 Web 配置](docs/WEB-ACCESS.md)。
+更新 Hub 和两台 Mac 的插件后，在「跨设备」使用同一 Google 账号登录，交换并导入双方配对卡。在目标 Mac 开启「允许远程控制本机」，即可从另一台打开原版 DSH Web。两端以本机保存的证书指纹相互认证。已设置 FRP 时优先直连，失败后通过 Hub 继续端到端加密。见 [配对和 FRP 配置](docs/WEB-ACCESS.md)。
 
 Hub 还可选配独立网页入口：手机或没有 DSH 插件的电脑也能通过 Google 账号选设备。目标机需另外开启服务器网页访问；该模式下服务器可以读取 DSH 网页内容。见 [浏览器入口说明](docs/WEB-ACCESS.md#browser-only-entry-optional)。
 
@@ -103,12 +103,13 @@ python3 -B -m unittest discover -s scripts -p 'test_*.py'  # 发布选择、校�
 swift test --package-path apps/ios  # 在 macOS 上测试 iOS 会话读取
 bash scripts/e2e.sh           # 原生客户端的 live 与 stored 路径
 node scripts/e2e-web.mjs           # 需 dsh CLI；本地双实例、模拟 Google 和中转
+node scripts/e2e-web.mjs --managed-frp  # 需 frps 和 frpc；验证 FRP 优先与断线回退
 node scripts/e2e-web.mjs --portal  # 独立网页、原生 WebSocket 和撤权
 ```
 
 ## 已知边界
 
-- 老会话同步不传终端、文件、附件或模型配置。远程 DSH Web 可以使用 DSH 本身开放的能力，网页流量通过 Hub 加密转发。
+- 老会话同步不传终端、文件、附件或模型配置。远程 DSH Web 可以使用 DSH 本身开放的能力，两台 Mac 间的网页流量通过 FRP 或 Hub 端到端加密传输。
 - 会话同步是单租户：合法的会话同步令牌可读全部会话；Web 设备令牌不能读取这些会话。
 - 会话同步快照不加密，服务端存明文（有上限：每会话 2000 条消息 / 单条 2 万字符）。
 - 单进程存储（JSON 原子替换）；不要多实例共享同一目录。

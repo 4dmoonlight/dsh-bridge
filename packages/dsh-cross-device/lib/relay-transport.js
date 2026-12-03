@@ -100,10 +100,11 @@ function openRelay(hub, frame, expected, { signal, onReady, onFrame, onClose }) 
   })
 }
 
-export async function registerRelayHost(hub, token, fingerprint, { portalAccess, ...callbacks }) {
+export async function registerRelayHost(hub, token, fingerprint, { portalAccess, paired, ...callbacks }) {
   const frame = { type: 'host', token, fingerprint }
   // An explicit false would break legacy Hubs' exact normal-mode frame shape.
   if (portalAccess === true) frame.portal_access = true
+  if (paired) return openRelay(hub, { ...frame, mux: true, paired: true }, 'ready', callbacks)
   try { return await openRelay(hub, { ...frame, mux: true }, 'ready', callbacks) }
   catch (error) {
     if (error.message !== 'invalid_auth') throw error
@@ -215,7 +216,7 @@ export async function connectRelayStream(hub, frame, signal) {
   return stream
 }
 
-export async function createRelayCertificate() {
+export async function generateRelayPem() {
   const root = await realpath(tmpdir())
   const dir = await realpath(await mkdtemp(join(root, 'dsh-relay-tls-')))
   if (dirname(dir) !== root || !basename(dir).startsWith('dsh-relay-tls-')) throw relayError('relay_certificate_error')
@@ -228,14 +229,22 @@ export async function createRelayCertificate() {
       'req', '-x509', '-newkey', 'rsa:2048', '-sha256', '-nodes', '-days', '365',
       '-subj', '/CN=dsh-device-relay', '-keyout', keyFile, '-out', certFile,
     ], { timeout: 8000, maxBuffer: 64 * 1024 })
-    const [key, cert] = await Promise.all([readFile(keyFile), readFile(certFile)])
-    const fingerprint = createHash('sha256').update(new X509Certificate(cert).raw).digest('hex')
-    return { fingerprint, context: createSecureContext({ key, cert, minVersion: 'TLSv1.3' }) }
+    const [key, cert] = await Promise.all([readFile(keyFile, 'utf8'), readFile(certFile, 'utf8')])
+    return { key, cert }
   } catch {
     throw relayError('relay_certificate_error', 503)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+export function relayCertificate({ key, cert }) {
+  const fingerprint = createHash('sha256').update(new X509Certificate(cert).raw).digest('hex')
+  return { fingerprint, context: createSecureContext({ key, cert, minVersion: 'TLSv1.3' }) }
+}
+
+export async function createRelayCertificate() {
+  return relayCertificate(await generateRelayPem())
 }
 
 function waitForTls(socket, stream, event, check) {
@@ -277,25 +286,30 @@ function waitForTls(socket, stream, event, check) {
   })
 }
 
-export function relayServerTls(stream, certificate) {
-  const socket = new TLSSocket(stream, { isServer: true, secureContext: certificate.context, minVersion: 'TLSv1.3' })
+export function relayServerTls(stream, certificate, requestCert = false) {
+  const socket = new TLSSocket(stream, { isServer: true, requestCert, rejectUnauthorized: false, secureContext: certificate.context, minVersion: 'TLSv1.3' })
   return waitForTls(socket, stream, 'secure')
 }
 
-export function relayClientTls(stream, fingerprint) {
+export function relayClientTls(stream, fingerprint, identity) {
   if (!/^[a-f0-9]{64}$/.test(fingerprint)) {
     stream.destroy()
     return Promise.reject(relayError('relay_bad_certificate', 403))
   }
-  // This is a freshly generated self-signed device cert. No application data is
-  // written or exposed until the exact certificate supplied by the Hub matches.
-  const socket = connectTls({ socket: stream, rejectUnauthorized: false, minVersion: 'TLSv1.3' })
+  // Paired Macs use the fingerprint from the locally imported pairing card.
+  // Verify the pin before allowing the caller to send any application data.
+  const socket = connectTls({ socket: stream, secureContext: identity?.context, rejectUnauthorized: false, minVersion: 'TLSv1.3' })
   return waitForTls(socket, stream, 'secureConnect', () => {
-    const raw = socket.getPeerCertificate()?.raw
-    if (!raw || createHash('sha256').update(raw).digest('hex') !== fingerprint) throw relayError('relay_bad_certificate', 403)
-    const certificate = new X509Certificate(raw)
-    if (Date.now() < Date.parse(certificate.validFrom) - 300000 || Date.now() >= Date.parse(certificate.validTo)) {
-      throw relayError('relay_bad_certificate', 403)
-    }
+    if (peerFingerprint(socket) !== fingerprint) throw relayError('relay_bad_certificate', 403)
   })
+}
+
+export function peerFingerprint(socket) {
+  const raw = socket.getPeerCertificate()?.raw
+  if (!raw) throw relayError('relay_bad_certificate', 403)
+  const cert = new X509Certificate(raw)
+  if (Date.now() < Date.parse(cert.validFrom) - 300000 || Date.now() >= Date.parse(cert.validTo)) {
+    throw relayError('relay_bad_certificate', 403)
+  }
+  return createHash('sha256').update(raw).digest('hex')
 }

@@ -13,7 +13,7 @@ Hub-mediated **session sync** for DeepSeek Harness on macOS:
   and renders other machines' sessions in the sidebar.
 - `apps/macos/` — Swift package: `dsh-bridge` CLI + SwiftUI window.
   Reads local DSH sessions (`~/.dsh/sessions`) and pushes/answers over HTTP.
-- scope: **session sync only**. No chat, no terminals, no file transfer, no E2E.
+- The standalone sync protocol covers session snapshots only, with no chat, terminal, or file-transfer endpoints. Google-paired Mac plugins also support end-to-end encrypted native Web access with FRP preference. See `docs/WEB-ACCESS.md`.
 
 ## Non-interactive install (copy-paste)
 
