@@ -20,6 +20,7 @@ const exec = promisify(execFile);
 const dsh = process.env.DSH_BIN || 'dsh';
 const pluginDir = fileURLToPath(new URL('../packages/dsh-cross-device/', import.meta.url));
 const localApi = '/api/cross-device/web';
+const viewContext = '/plugins/dsh-cross-device/view-context.json';
 const portalDataPort = process.argv.includes('--portal-8443') ? 8443 : undefined;
 const portalMode = portalDataPort !== undefined || process.argv.includes('--portal');
 const portalOrigin = 'https://relay.example.test';
@@ -456,6 +457,7 @@ async function browserPortalSmoke() {
   assert.equal((await http({ ...view, authority: second.host }, '/', { cookie })).status, 401,
     'view cookies do not authenticate a different data origin');
   assert.equal((await http(view, localApi + '/status', { cookie, headers: {'sec-fetch-site':'same-origin'} })).status, 404);
+  assert.deepEqual(JSON.parse((await http(view, viewContext, { cookie })).text), { view: 'remote', route: 'portal' });
   const active = await openMux(view, cookie);
   assert.equal(active.status, 101);
   const extra = new URL(JSON.parse((await select(secondOwner)).text).entry_url);
@@ -571,6 +573,8 @@ try {
   assert.notEqual(browserCookie, bCookie, 'native session cookie stays on target');
   assert.equal((await http(view, entry.pathname, { method: 'POST', body, headers: { origin: view.origin } })).status, 401, 'entry grant cannot be replayed');
   assert.equal((await http(view, localApi + '/status', { cookie: browserCookie })).status, 404);
+  assert.deepEqual(JSON.parse((await http(view, viewContext, { cookie: browserCookie })).text),
+    { view: 'remote', route: (stcpMode || frp) ? 'frp' : 'hub' });
   const original = await http(view, '/', { cookie: browserCookie });
   assert.equal(original.status, 200);
   assert.ok(/__DSH_BOOT__/.test(original.text), 'expected a native DSH boot payload');
@@ -590,6 +594,7 @@ try {
       if (!recovered) await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.ok(recovered, 'same view must recover via mutually authenticated Hub after FRP disconnects');
+    assert.deepEqual(JSON.parse((await http(view, viewContext, { cookie: browserCookie })).text), { view: 'remote', route: 'hub' });
   }
   const { diagnostics } = ok(await api(a, aCookie, '/status')).devices.find(d => d.device_id === target.device_id);
   assert.match(diagnostics.connection_id, /^[a-f0-9]{24}$/);

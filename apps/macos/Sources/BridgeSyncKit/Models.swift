@@ -114,6 +114,8 @@ public struct SyncResponse: Codable, Sendable {
     public var skipped: [String]
     public var removed: [String]
     public var cursor: Int
+    public var baseCheckpoint: String?
+    public var checkpoint: String?
 }
 
 public struct SessionListResponse: Codable, Sendable {

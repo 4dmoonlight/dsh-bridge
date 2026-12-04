@@ -2,6 +2,7 @@
 // and admission byte are inside TLS. Browser bytes start only after admission.
 import { connect, createServer } from 'node:net'
 import { addAbortListener, once } from 'node:events'
+import { HELLO_SIZE, localVpnAddress, offerBinding, openLanOffer, readBytes, readOffer } from './lan-offer.js'
 import { failureReason } from './connection-log.js'
 import { createHash } from 'node:crypto'
 import { acceptMux } from './relay-mux.js'
@@ -17,47 +18,26 @@ function binding(info) {
   return createHash('sha256').update(JSON.stringify([info.lease_id, info.authority, info.grant_hash, info.expires_at])).digest()
 }
 
-function readBytes(socket, size) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(fail, 4000)
-    timer.unref()
-    function done() {
-      clearTimeout(timer)
-      socket.off('readable', read)
-      socket.off('close', fail)
-      socket.off('end', fail)
-      socket.off('error', fail)
-    }
-    function fail() { done(); reject(relayError('pair_handshake_failed')) }
-    function read() {
-      const bytes = socket.read(size)
-      if (bytes) { done(); resolve(bytes) }
-      else if (socket.destroyed || socket.readableEnded) fail()
-    }
-    socket.on('readable', read).once('close', fail).once('end', fail).once('error', fail)
-    read()
-  })
-}
-
-export function createPairedHost({ certificate, peer, target, signal, log = () => {} }) {
+export function createPairedHost({ certificate, peer, target, signal, addressFor = localVpnAddress, log = () => {} }) {
   const leases = new Map()
   const sockets = new Set()
   let activeStreams = 0
-  let listener
+  const listeners = new Set()
   const closeLease = id => {
     const lease = leases.get(id)
     if (!lease) return
     leases.delete(id)
     clearTimeout(lease.timer)
+    lease.offer?.close()
     lease.socket?.destroy()
   }
   signal.addEventListener('abort', () => {
-    listener?.close()
+    for (const listener of listeners) listener.close()
     for (const id of leases.keys()) closeLease(id)
     for (const socket of sockets) socket.destroy()
   }, { once: true })
 
-  async function accept(raw, expectedLease) {
+  async function accept(raw, expectedLease, route = expectedLease ? 'hub' : 'frp', offer) {
     if (signal.aborted || sockets.size >= MAX_PENDING) return raw.destroy()
     sockets.add(raw)
     raw.on('error', () => {})
@@ -71,13 +51,24 @@ export function createPairedHost({ certificate, peer, target, signal, log = () =
       const lease = leases.get(id)
       if (lease) admittedLeaseId = id
       if (signal.aborted || !lease || expectedLease && id !== expectedLease || lease.info.expires_at <= Date.now() ||
-          peer(lease.info.viewer_id)?.fingerprint !== fingerprint || !header.subarray(32).equals(binding(lease.info))) {
+          peer(lease.info.viewer_id)?.fingerprint !== fingerprint || offer && lease.offer !== offer) {
         throw relayError('device_not_paired', 403)
       }
+      const proof = binding(lease.info)
+      if (route === 'hub' && expectedLease === id && header.subarray(32).equals(offerBinding(proof))) {
+        const hello = await readBytes(tls, HELLO_SIZE)
+        if (signal.aborted || leases.get(id) !== lease || peer(lease.info.viewer_id)?.fingerprint !== fingerprint ||
+            lease.info.expires_at <= Date.now()) throw relayError('device_not_paired', 403)
+        const reply = await openLanOffer({ lease, hello, certificate, addressFor, accept, signal })
+        tls.end(reply)
+        return
+      }
+      if (!header.subarray(32).equals(proof)) throw relayError('device_not_paired', 403)
+      lease.offer?.close(raw)
       // Only a newly authenticated carrier for the same pair/lease can replace a dropped path.
       lease.socket?.destroy()
       lease.socket = tls
-      log('carrier.accept', { leaseId: id, route: expectedLease ? 'hub' : 'frp' })
+      log('carrier.accept', { leaseId: id, route })
       tls.once('close', () => { if (lease.socket === tls) lease.socket = null })
       tls.write(Buffer.from([ACK]))
       acceptMux(tls, stream => {
@@ -85,11 +76,11 @@ export function createPairedHost({ certificate, peer, target, signal, log = () =
             activeStreams >= MAX_PENDING) return stream.destroy()
         activeStreams++
         stream.once('close', () => { activeStreams-- })
-        target.accept(lease.info, stream)
+        target.accept(lease.info, stream, route)
       })
     } catch (error) {
       if (admittedLeaseId && leases.has(admittedLeaseId)) {
-        log('carrier.rejected', { leaseId: admittedLeaseId, route: expectedLease ? 'hub' : 'frp', reason: failureReason(error) })
+        log('carrier.rejected', { leaseId: admittedLeaseId, route, reason: failureReason(error) })
       }
       tls?.destroy()
       raw.destroy()
@@ -98,7 +89,10 @@ export function createPairedHost({ certificate, peer, target, signal, log = () =
 
   return {
     async listen(port) {
-      listener = createServer(raw => { void accept(raw) })
+      signal.throwIfAborted()
+      const listener = createServer(raw => { void accept(raw) })
+      listeners.add(listener)
+      listener.once('close', () => listeners.delete(listener))
       listener.maxConnections = MAX_PENDING
       listener.listen({ host: '127.0.0.1', port, exclusive: true })
       try { await once(listener, 'listening', { signal }) }
@@ -170,10 +164,10 @@ export async function selectCarrier({ prepare, admit, signal, prefer, standby, h
   }
 }
 
-export async function dialPaired({ peer, certificate, lease, relay, stcp, signal, onRoute, history = {}, log = () => {} }) {
+export async function dialPaired({ peer, certificate, lease, relay, stcp, vpn, signal, onRoute, history = {}, log = () => {} }) {
   const since = performance.now()
   const hasFrp = Boolean(stcp || peer.endpoint)
-  const cooling = hasFrp && history.retryAt > Date.now()
+  const cooling = !vpn && hasFrp && history.retryAt > Date.now()
   let reason = cooling ? 'cooldown' : undefined
   function recordFrpFailure(code) {
     reason = code
@@ -182,40 +176,67 @@ export async function dialPaired({ peer, certificate, lease, relay, stcp, signal
   }
   const prefer = hasFrp && !cooling ? 'frp' : 'hub'
   const standby = hasFrp ? (cooling ? 'frp' : 'hub') : null
-  const result = await selectCarrier({ prefer, standby, signal, headStart: cooling || stcp ? 1200 : 350,
-    async prepare(route, pathSignal) {
-      const fields = { route, leaseId: lease.lease_id }
-      log('route.start', fields)
-      let raw, timer
-      try {
-        if (route === 'frp' && stcp) raw = await stcp(pathSignal)
-        else if (route === 'frp') {
-          const address = new URL('tcp://' + peer.endpoint)
-          raw = connect({ host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port), signal: pathSignal })
-          raw.on('error', () => {})
-          timer = setTimeout(() => raw.destroy(relayError('frp_timeout')), 2500)
-          await once(raw, 'connect', { signal: pathSignal })
-        } else raw = await relay(pathSignal)
-        const cancelled = addAbortListener(pathSignal, () => raw.destroy())
-        raw.once('close', () => cancelled[Symbol.dispose]())
-        pathSignal.throwIfAborted()
-        return await relayClientTls(raw, peer.fingerprint, certificate)
-      } catch (error) { raw?.destroy(); throw error }
-      finally { clearTimeout(timer) }
-    },
-    async admit(socket) {
-      socket.write(Buffer.concat([Buffer.from(lease.lease_id, 'ascii'), binding(lease)]))
-      if ((await readBytes(socket, 1))[0] !== ACK) throw relayError('pair_handshake_failed')
-    },
-    onFailure(route, error) {
-      const failed = failureReason(error)
-      if (route === 'frp') recordFrpFailure(failed)
-      log('route.failed', { leaseId: lease.lease_id, route, reason: failed, elapsed: performance.now() - since })
-    },
-  })
+  async function prepare(route, pathSignal) {
+    const fields = { route, leaseId: lease.lease_id }
+    log('route.start', fields)
+    let raw, timer
+    try {
+      if (route === 'vpn') {
+        raw = await vpn(pathSignal, async hello => {
+          const control = await prepare('hub-control', pathSignal)
+          try {
+            control.write(Buffer.concat([Buffer.from(lease.lease_id, 'ascii'), offerBinding(binding(lease)), hello]))
+            return await readOffer(control)
+          } finally { control.destroy() }
+        })
+      } else if (route === 'frp' && stcp) raw = await stcp(pathSignal)
+      else if (route === 'frp') {
+        const address = new URL('tcp://' + peer.endpoint)
+        raw = connect({ host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port), signal: pathSignal })
+        raw.on('error', () => {})
+        timer = setTimeout(() => raw.destroy(relayError('frp_timeout')), 2500)
+        await once(raw, 'connect', { signal: pathSignal })
+      } else raw = await relay(pathSignal)
+      const cancelled = addAbortListener(pathSignal, () => raw.destroy())
+      raw.once('close', () => cancelled[Symbol.dispose]())
+      pathSignal.throwIfAborted()
+      return await relayClientTls(raw, peer.fingerprint, certificate)
+    } catch (error) { raw?.destroy(); throw error }
+    finally { clearTimeout(timer) }
+  }
+  async function admit(socket) {
+    socket.write(Buffer.concat([Buffer.from(lease.lease_id, 'ascii'), binding(lease)]))
+    if ((await readBytes(socket, 1))[0] !== ACK) throw relayError('pair_handshake_failed')
+  }
+  function onFailure(route, error) {
+    const failed = failureReason(error)
+    if (route === 'frp') recordFrpFailure(failed)
+    log('route.failed', { leaseId: lease.lease_id, route, reason: failed, elapsed: performance.now() - since })
+  }
+  let result
+  if (vpn) {
+    const stop = new AbortController()
+    const path = AbortSignal.any([signal, stop.signal])
+    const timeout = setTimeout(() => stop.abort(), 4500)
+    let socket
+    try { socket = await prepare('vpn', path) }
+    catch (err) { onFailure('vpn', err); reason = 'vpn_unavailable' }
+    finally { clearTimeout(timeout) }
+    signal.throwIfAborted()
+    if (socket) {
+      // Once a lease preface is sent, a lost acknowledgement is ambiguous.
+      try { await admit(socket); signal.throwIfAborted() }
+      catch (err) { socket.destroy(); onFailure('vpn', err); throw err }
+      result = { route: 'vpn', socket }
+    }
+  }
+  result ??= await selectCarrier({ prefer, standby, signal, headStart: cooling || stcp ? 1200 : 350,
+    prepare, admit, onFailure })
   if (result.route === 'frp') {
     history.failures = 0
     history.retryAt = 0
+    if (reason !== 'vpn_unavailable') reason = undefined
+  } else if (result.route === 'vpn') {
     reason = undefined
   } else if (hasFrp && !reason) {
     recordFrpFailure('frp_slow')

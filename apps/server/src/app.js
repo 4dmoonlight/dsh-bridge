@@ -204,6 +204,11 @@ export async function createHubApp(options) {
       return sendEmpty(res, 204);
     }
 
+    if (method === 'GET' && path === '/v1/sync/checkpoint') {
+      const device = requireDevice(req);
+      return sendJson(res, 200, { checkpoint: store.checkpoint(device.id) });
+    }
+
     if (method === 'POST' && path === '/v1/sessions/sync') {
       const device = requireDevice(req);
       const body = await readJson(req, bodyLimit);
@@ -217,13 +222,14 @@ export async function createHubApp(options) {
         deleted: body.deleted ?? [],
         full: body.full === true,
       });
-      for (const id of result.accepted) {
+      for (const id of new Set(result.changed)) {
+        if (!store.getSession(id)) continue;
         events.publish('session.updated', { session: summaryOf(store.getSession(id)), deviceId: device.id });
       }
       for (const id of result.removed) {
         events.publish('session.deleted', { id, deviceId: device.id });
       }
-      if (result.accepted.length || result.removed.length) {
+      if (result.changed.length || result.removed.length) {
         events.publish('device.updated', {
           device: { ...store.listDevices().find((d) => d.id === device.id), online: true },
         });

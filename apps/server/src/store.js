@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { HttpError, isIsoDate, nowIso, randomId, sha256 } from './util.js';
@@ -46,6 +47,7 @@ export class Store {
     this.file = join(options.dataDir, options.fileName ?? 'hub-store.json');
     this.state = EMPTY();
     this._queue = Promise.resolve();
+    this.epoch = randomId('');
   }
 
   async load() {
@@ -67,12 +69,22 @@ export class Store {
     return this.state.revision;
   }
 
-  #mutate(fn) {
+  checkpoint(deviceId, state = this.state) {
+    return this.epoch + '.' + (state.devices[deviceId]?.sessionRevision ?? 0);
+  }
+
+  #markSessions(state, deviceId) {
+    const device = state.devices[deviceId];
+    if (device) state.devices[deviceId] = { ...device, sessionRevision: state.revision };
+  }
+
+  #mutate(fn, needsWrite = () => true) {
     const run = this._queue.then(async () => {
       // Mutations replace or delete complete records. Copy the indexes, sharing
       // unchanged records and their message arrays with the committed snapshot.
       const next = { ...this.state, devices: { ...this.state.devices }, sessions: { ...this.state.sessions } };
       const result = fn(next);
+      if (!needsWrite(result)) return result;
       await this.#flush(next);
       this.state = next;
       return result;
@@ -140,7 +152,9 @@ export class Store {
     const deletedIds = Array.isArray(payload.deleted) ? payload.deleted.filter((x) => typeof x === 'string') : [];
     const incoming = Array.isArray(payload.sessions) ? payload.sessions : [];
     return this.#mutate((state) => {
+      const baseCheckpoint = this.checkpoint(payload.deviceId, state);
       const accepted = [];
+      const changed = [];
       const skipped = [];
       const removed = [];
       for (const raw of incoming) {
@@ -153,11 +167,23 @@ export class Store {
             skipped.push(candidate.id);
             continue;
           }
+          // Compare the normalized snapshot, excluding fields assigned by this store.
+          const comparable = { ...candidate, revision: existing.revision, syncedAt: existing.syncedAt };
+          if (raw.updatedAt == null) {
+            comparable.updatedAt = existing.updatedAt;
+            if (raw.createdAt == null) comparable.createdAt = existing.createdAt;
+          }
+          if (isDeepStrictEqual(existing, comparable)) {
+            accepted.push(candidate.id);
+            continue;
+          }
         }
         state.revision += 1;
+        if (existing && existing.deviceId !== payload.deviceId) this.#markSessions(state, existing.deviceId);
         candidate.revision = state.revision;
         state.sessions[candidate.id] = candidate;
         accepted.push(candidate.id);
+        changed.push(candidate.id);
       }
       for (const id of deletedIds) {
         const existing = state.sessions[id];
@@ -175,8 +201,10 @@ export class Store {
           }
         }
       }
-      return { accepted, skipped, removed, cursor: state.revision };
-    });
+      if (removed.length) state.revision++;
+      if (changed.length || removed.length) this.#markSessions(state, payload.deviceId);
+      return { accepted, changed, skipped, removed, cursor: state.revision, baseCheckpoint, checkpoint: this.checkpoint(payload.deviceId, state) };
+    }, result => result.changed.length || result.removed.length);
   }
 
   listSessions({ deviceId, query, limit = 50, cursor = 0 } = {}) {
@@ -218,6 +246,8 @@ export class Store {
       if (!existing) return false;
       if (deviceId && existing.deviceId !== deviceId) return false;
       delete state.sessions[id];
+      state.revision++;
+      this.#markSessions(state, existing.deviceId);
       return true;
     });
   }

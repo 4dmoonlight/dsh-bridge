@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const prefix = '/api/cross-device'
+const contextUrl = '/plugins/dsh-cross-device/view-context.json'
 const localOrigin = 'https://local.example'
 const entrySecret = 'mock-relay-secret_'.padEnd(43, 'A')
 const entryHost = '11111111111111111111111111111111.dsh-relay.localhost'
@@ -32,6 +33,7 @@ function mount(t, route, options = {}) {
   // This deliberately small harness keeps all effects and navigation offline.
   const registrations = new Map(), hooks = new Map(), listeners = new Map(), timers = new Set(), requests = []
   let frame, effects, writes = 0, stopped = false
+  let panelVisible = !options.collapsed, intersect
   const react = {
     createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
     useState(initial) {
@@ -52,10 +54,18 @@ function mount(t, route, options = {}) {
       frame = { slots: hooks.get(node.type), cursor: 0 }
       return expand(node.type(node.props))
     }
+    if (options.collapsed && node.props.ref) node.props.ref.current = { getClientRects: () => panelVisible ? [1] : [] }
     return { ...node, children: node.children.map(expand) }
   }
   const window = {
-    location: { origin: localOrigin },
+    location: { origin: options.origin ?? localOrigin },
+    IntersectionObserver: options.collapsed && class {
+      constructor(cb) { intersect = cb }
+      observe() {}
+      disconnect() { intersect = null }
+    },
+    document: { hidden: false,
+      addEventListener: (name, cb) => listeners.set(name, cb), removeEventListener: name => listeners.delete(name) },
     setInterval(callback) { timers.add(callback); return callback },
     clearInterval(callback) { timers.delete(callback) },
     addEventListener(name, callback) { listeners.set(name, callback) },
@@ -95,13 +105,13 @@ function mount(t, route, options = {}) {
     assert.equal(timers.size, 0)
     assert.equal(listeners.size, 0)
     for (const { url, path, init, body } of requests) {
-      assert.match(url, /^\/api\/cross-device\/web\/(?:status|portal-control|open|revoke|google\/start|pair\/(?:peer|card|frp))$/)
+      if (url !== contextUrl) assert.match(url, /^\/api\/cross-device\/web\/(?:status|portal-control|open|vpn(?:\/(?:detail|save))?|revoke|google\/start|pair\/(?:peer|card|frp))$/)
       assert.equal(init.headers['x-cross-device'], '1')
       assert.equal(init.mode, 'same-origin')
       assert.equal(init.credentials, 'same-origin')
       assert.equal(init.redirect, 'error')
       assert.equal(init.cache, 'no-store')
-      assert.equal(init.referrerPolicy, ([googleStart, portalControl, '/web/revoke'].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
+      assert.equal(init.referrerPolicy, ([googleStart, portalControl, '/web/revoke', '/web/vpn'].includes(path) || (path.startsWith('/web/pair/') || path.startsWith('/web/vpn/'))) ? 'origin' : undefined)
       assert.equal(init.headers.authorization, undefined)
       if (init.method === 'POST') {
         assert.equal(init.headers['content-type'], 'application/json')
@@ -112,6 +122,8 @@ function mount(t, route, options = {}) {
   })
   return {
     render, unmount, requests, writes: () => writes,
+    showPanel(value) { panelVisible = value; intersect?.([{ isIntersecting: value }]) },
+    visible(value) { window.document.hidden = !value; listeners.get('visibilitychange')?.() },
     tick: () => { for (const callback of timers) callback() },
     focus: () => listeners.get('focus')?.(),
     settle: async () => { await new Promise(setImmediate); return render() },
@@ -137,6 +149,40 @@ function popup() {
   return { tab, destinations }
 }
 
+test('remote panel follows the live route and offers only read-only status', async t => {
+  let reply = { view: 'remote', route: 'vpn' }
+  const panel = mount(t, ({ url }) => { assert.equal(url, contextUrl); return reply }, { origin: new URL(entry).origin })
+  panel.render()
+  let tree = await panel.settle()
+  assert.match(text(tree), /正在远程控制这台 Mac.*VPN（局域网直连）/)
+  assert.doesNotMatch(text(tree), /Google|撤销设备|高级设置|404/)
+  assert.equal(nodes(tree, 'button').length, 0)
+  for (const [route, label] of [['frp', 'FRP 中转'], ['hub', 'Hub 中继'], ['untrusted text', '暂时无法确认']]) {
+    reply = { view: 'remote', route }
+    panel.focus()
+    tree = await panel.settle()
+    assert.ok(text(tree).includes('当前连接线路：' + label))
+    assert.ok(!text(tree).includes('untrusted text'))
+  }
+  reply = { http: 502 }
+  panel.tick()
+  tree = await panel.settle()
+  assert.match(text(tree), /暂时无法确认.*重新获取线路/)
+  reply = { view: 'remote', route: 'vpn' }
+  button(tree, '重新获取线路').props.onClick()
+  assert.match(text(await panel.settle()), /当前连接线路：VPN/)
+})
+
+test('recognizes browser portal sessions and preserves real local status errors', async t => {
+  const portalPanel = mount(t, () => ({ view: 'remote', route: 'portal' }), { origin: 'https://' + 'a'.repeat(32) + '.example.test' })
+  portalPanel.render()
+  assert.match(text(await portalPanel.settle()), /Hub 中继（浏览器门户）/)
+  const local = mount(t, () => ({ http: 404 }))
+  local.render()
+  assert.match(text(await local.settle()), /读取跨设备状态失败.*HTTP 404/)
+  assert.deepEqual(local.requests.map(r => r.path), ['/web/status'])
+})
+
 test('shows only same-account Web presence and handles polling, focus, and retry', async (t) => {
   const initial = deferred()
   let next = initial.promise
@@ -153,7 +199,7 @@ test('shows only same-account Web presence and handles polling, focus, and retry
   }))
   let tree = await panel.settle()
   assert.doesNotMatch(JSON.stringify(tree), /hidden-/)
-  assert.deepEqual(nodes(tree, 'li').map((row) => text(row.children[0])), ['远程设备在线', '离线设备离线', '未开设备在线远程连接未就绪'])
+  assert.deepEqual(nodes(tree, 'li').map((row) => text(row.children[0])), ['远程设备在线不使用 VPN', '离线设备离线不使用 VPN', '未开设备在线不使用 VPN远程连接未就绪'])
   assert.deepEqual(nodes(tree, 'li').map((row) => button(row, '打开 Web').props.disabled), [false, true, true])
   for (const row of nodes(tree, 'li').slice(1)) button(row, '打开 Web').props.onClick()
   assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
@@ -621,4 +667,98 @@ test('enrolled same-account Mac offers one-click Web access and account-wide rev
   assert.equal(button(row, '导入配对卡'), undefined)
   button(row, '撤销设备').props.onClick()
   assert.equal(nodes(await panel.settle(), 'li').length, 0)
+})
+
+test('VPN selector changes only the chosen device via the owner-side API', async t => {
+  const profiles = [{ id: 'office', label: 'Office VPN' }]
+  let chosen = ''
+  const panel = mount(t, ({ path, body }) => {
+    if (path === '/web/status') return status({ vpn_profiles: profiles, devices: [
+      { ...peer, vpn_profile: chosen }, { ...peer, device_id: 'other', device_name: 'Other Mac' },
+    ] })
+    assert.equal(path, '/web/vpn')
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), { profile: 'office', device_id: 'peer' })
+    chosen = body.profile
+    return { ok: true }
+  })
+  panel.render()
+  const selects = nodes(await panel.settle(), 'select')
+  assert.equal(selects.length, 2)
+  selects[0].props.onChange({ target: { value: 'office' } })
+  await panel.settle()
+  assert.deepEqual(nodes(await panel.settle(), 'select').map(s => s.props.value), ['office', ''])
+})
+
+test('owner can inspect and edit a VPN without reading or replacing stored credentials, and add a new profile', async t => {
+  const pin = 'b'.repeat(64)
+  const fields = { id: 'office', label: 'Office', gateway: 'vpn.example.test', username: 'user', revision: 'v1',
+    ike_proposals: 'default', esp_proposals: 'default', targets: { [pin]: 'studio.example.test' } }
+  const saved = []
+  const panel = mount(t, ({ path, body }) => {
+    if (path === '/web/status') return status({ vpn_profiles: [{ id: 'office', label: 'Office' }] })
+    if (path === '/web/vpn/detail') return { peers: [{ fingerprint: pin, device_id: 'peer' }],
+      profile: body.id ? fields : { ...fields, id: 'vpn-new', label: '', username: '', gateway: '', revision: '', targets: {} } }
+    assert.equal(path, '/web/vpn/save'); saved.push(body); return { ok: true }
+  })
+  panel.render()
+  let tree = await panel.settle()
+  button(tree, '管理 VPN 配置').props.onClick()
+  button(panel.render(), 'Office · 查看或编辑').props.onClick()
+  tree = await panel.settle()
+  assert.equal(input(tree, 'L2TP/IPSec 网关').props.value, 'vpn.example.test')
+  assert.equal(input(tree, 'VPN 密码').props.type, 'password')
+  assert.equal(input(tree, 'IPSec 预共享密钥').props.value, '')
+  change(tree, '配置名称', 'Office 2')
+  button(panel.render(), '保存并应用').props.onClick()
+  tree = await panel.settle()
+  assert.equal(saved[0].password, ''); assert.equal(saved[0].psk, '')
+  assert.equal(saved[0].label, 'Office 2'); assert.deepEqual(saved[0].targets, fields.targets)
+  button(tree, '添加 VPN 配置').props.onClick()
+  tree = await panel.settle()
+  assert.equal(button(tree, '保存并应用').props.disabled, true)
+  for (const [label, value] of [['配置名称', 'Second'], ['VPN 用户名', 'user'], ['L2TP/IPSec 网关', 'vpn.example.test'],
+    ['VPN 密码', 'fixture-password'], ['IPSec 预共享密钥', 'fixture-psk'], ['设备证书指纹（SHA-256）', pin],
+    ['Mac 内网地址或主机名', 'host.example.test']]) change(panel.render(), label, value)
+  button(panel.render(), '保存并应用').props.onClick()
+  tree = await panel.settle()
+  assert.equal(saved[1].revision, ''); assert.equal(saved[1].id, 'vpn-new')
+  assert.equal(saved[1].psk, 'fixture-psk')
+  assert.doesNotMatch(JSON.stringify(tree), /fixture-psk|fixture-password/)
+})
+
+test('device and remote route panels suspend reads in the background and catch up once on return', async t => {
+  for (const origin of [localOrigin, new URL(entry).origin]) {
+    const panel = mount(t, () => origin === localOrigin ? status() : { view: 'remote', route: 'frp' }, { origin })
+    panel.visible(false)
+    panel.render()
+    panel.tick()
+    assert.equal(panel.requests.length, 0)
+    panel.visible(true)
+    panel.focus()
+    await panel.settle()
+    assert.equal(panel.requests.length, 1)
+    panel.visible(false)
+    panel.tick()
+    panel.focus()
+    assert.equal(panel.requests.length, 1)
+    panel.visible(true)
+    await panel.settle()
+    assert.equal(panel.requests.length, 2)
+  }
+})
+
+test('a mounted panel hidden by the host resumes on expansion', async t => {
+  const panel = mount(t, () => status(), { collapsed: true })
+  panel.render()
+  panel.tick()
+  assert.equal(panel.requests.length, 0)
+  panel.showPanel(true)
+  await panel.settle()
+  assert.equal(panel.requests.length, 1)
+  panel.showPanel(false)
+  panel.tick()
+  assert.equal(panel.requests.length, 1)
+  panel.showPanel(true)
+  await panel.settle()
+  assert.equal(panel.requests.length, 2)
 })

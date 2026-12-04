@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -19,6 +20,10 @@ public struct HubError: Error, CustomStringConvertible, Sendable {
 
 public final class HubClient: @unchecked Sendable {
     public let baseURL: URL
+    var syncIdentity: String {
+        SHA256.hash(data: Data((baseURL.absoluteString + "\0" + token).utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
     private let token: String
     private let session: URLSession
     private let decoder = JSONDecoder()
@@ -50,6 +55,16 @@ public final class HubClient: @unchecked Sendable {
             path: "/v1/devices/register",
             body: Body(name: name, platform: platform, hostname: hostname)
         )
+    }
+
+    func currentCheckpoint() async throws -> String? {
+        struct Response: Decodable { let checkpoint: String }
+        do {
+            let response: Response = try await request(method: "GET", path: "/v1/sync/checkpoint")
+            return response.checkpoint
+        } catch let error as HubError where error.status == 404 {
+            return nil
+        }
     }
 
     public func sync(sessions: [HubSession], full: Bool = false, deleted: [String] = []) async throws -> SyncResponse {

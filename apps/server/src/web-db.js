@@ -73,6 +73,7 @@ export class WebDb {
       key: database.prepare('SELECT fingerprint, enrolled_at FROM web_device_keys WHERE device_id = ?'),
       revoke: database.prepare('DELETE FROM web_devices WHERE device_id = ? AND device_id IN (SELECT device_id FROM web_google_bindings WHERE subject_hash = ?)'),
       renameDevice: database.prepare('UPDATE web_devices SET device_name = ? WHERE device_id = ?'),
+      deviceName: database.prepare('SELECT device_name FROM web_devices WHERE device_id = ?'),
       publishPresence: database.prepare(
         'UPDATE web_devices SET device_name = ?, last_seen_at = ?, web_url = ? WHERE device_id = ?',
       ),
@@ -210,7 +211,9 @@ export class WebDb {
   }
 
   publishPresence(deviceId, deviceName, webUrl) {
+    const previous = this.statements.deviceName.get(deviceId);
     this.statements.publishPresence.run(deviceName, this.now(), webUrl, deviceId);
+    return previous?.device_name !== deviceName;
   }
 
   listPeers(deviceId) {

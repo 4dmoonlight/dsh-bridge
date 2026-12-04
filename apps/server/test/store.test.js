@@ -120,3 +120,26 @@ test('session list pages follow display order, including ties, after a numeric r
   }
   assert.deepEqual((await readPage(store.revision)).sessions, []);
 });
+
+test('identical snapshots preserve the file, revision and device checkpoint; deletion invalidates only its owner', async t => {
+  const store = await openStore(t);
+  const mac = (await store.registerDevice({ name: 'Mac' })).device.id;
+  const other = (await store.registerDevice({ name: 'Other' })).device.id;
+  const otherCheckpoint = store.checkpoint(other);
+  const session = { id: 's', updatedAt: '2026-11-01T10:00:00Z', messages: [{ role: 'user', text: 'Hi' }] };
+  const first = await store.syncSessions({ deviceId: mac, sessions: [session] });
+  // Any attempted atomic write now fails.
+  await mkdir(store.file + '.tmp');
+  const replay = await store.syncSessions({ deviceId: mac, full: true, sessions: [session] });
+  assert.deepEqual(replay.accepted, ['s']);
+  assert.deepEqual(replay.changed, []);
+  assert.equal(replay.cursor, first.cursor);
+  assert.equal(replay.checkpoint, first.checkpoint);
+  await rm(store.file + '.tmp', { recursive: true });
+  const changed = await store.syncSessions({ deviceId: mac, sessions: [{ ...session, messages: [{ role: 'user', text: 'Edited' }] }] });
+  assert.deepEqual(changed.changed, ['s']);
+  assert.equal(changed.baseCheckpoint, first.checkpoint);
+  await store.deleteSession('s');
+  assert.notEqual(store.checkpoint(mac), changed.checkpoint);
+  assert.equal(store.checkpoint(other), otherCheckpoint);
+})

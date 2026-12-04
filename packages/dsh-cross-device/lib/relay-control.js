@@ -96,14 +96,15 @@ export function createRelayController(ctx, pairing) {
       if (pairing && !current.portalAccess) throw relayError('portal_not_enabled')
       socket = await relayServerTls(raw, certificate)
       if (control !== current || abort.signal.aborted || !current.target) throw relayError('relay_closed')
+      const route = frame.portal === true ? 'portal' : 'hub'
       if (frame.mux === true) {
         acceptMux(socket, stream => {
           if (control !== current || abort.signal.aborted || current.incoming >= MAX_INCOMING) return stream.destroy()
           current.incoming++
           stream.once('close', () => { current.incoming-- })
-          current.target.accept(frame, stream)
+          current.target.accept(frame, stream, route)
         })
-      } else current.target.accept(frame, socket)
+      } else current.target.accept(frame, socket, route)
       if (!socket.destroyed) {
         socket.once('close', () => { current.incoming-- })
         return
@@ -150,7 +151,7 @@ export function createRelayController(ctx, pairing) {
         registration = current.registration ?? await pairing.enroll?.(current.identity, certificate.fingerprint)
         if (control !== current || abort.signal.aborted) return
         current.registration = registration
-        current.pairedHost = createPairedHost({ certificate, peer: pairing.peer, target: current.target, signal: abort.signal, log })
+        current.pairedHost = createPairedHost({ certificate, peer: pairing.peer, addressFor: pairing.addressFor, target: current.target, signal: abort.signal, log })
         const endpoint = pairing.frpEndpoint()
         if (endpoint || registration?.stcp) {
           try {
@@ -372,6 +373,7 @@ export function createRelayController(ctx, pairing) {
         if (pairing) {
           const history = routeHistory(peer)
           return dialPaired({ peer, certificate, lease, relay, signal, history, log,
+            vpn: pairing.vpn?.(identity, peer),
             stcp: info.stcp && (s => connectStcp(info.stcp, s)),
             onRoute(route, socket) {
               history.connectionId = connectionId(lease.lease_id)

@@ -4,6 +4,7 @@ import http from 'node:http'
 import https from 'node:https'
 
 const ENTRY = '/dsh-relay-enter'
+const VIEW_CONTEXT = '/plugins/dsh-cross-device/view-context.json'
 const MUX = '/api/remote.mux'
 const MAX_LEASE_MS = 30 * 60_000
 const MAX_ENTRY_BYTES = 512
@@ -349,10 +350,10 @@ export function createRelayTarget(ctx) {
 
   const server = http.createServer((req, res) => {
     req.on('error', () => res.destroy())
-    const lease = bySocket.get(req.socket)
+    const { lease, route } = bySocket.get(req.socket) ?? {}
     const target = inspectTarget(req.url)
     const status = checkedRequest(req, lease, !['GET', 'HEAD'].includes(req.method) ||
-      Boolean(target && inTree(target, '/api')))
+      target === VIEW_CONTEXT || Boolean(target && inTree(target, '/api')))
     if (status) return denyHttp(res, status)
     if (!target) return denyHttp(res, 400)
     if (!METHODS.has(req.method)) return denyHttp(res, 405)
@@ -367,11 +368,18 @@ export function createRelayTarget(ctx) {
     try {
       const session = activeSession(lease)
       if (!session) return denyHttp(res, 502)
+      if (target === VIEW_CONTEXT) {
+        if (req.method !== 'GET') return denyHttp(res, 405)
+        const body = JSON.stringify({ view: 'remote', route })
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8',
+          'content-length': Buffer.byteLength(body), 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }).end(body)
+        return
+      }
       proxyHttp(req, res, session)
     } catch { denyHttp(res, 502) }
   })
   server.on('upgrade', (req, socket, head) => {
-    const lease = bySocket.get(socket)
+    const lease = bySocket.get(socket)?.lease
     const status = checkedRequest(req, lease, true)
     if (status) return denyUpgrade(socket, status)
     if (req.method !== 'GET' || req.url !== MUX) return denyUpgrade(socket, 404)
@@ -388,7 +396,7 @@ export function createRelayTarget(ctx) {
   server.on('clientError', (_error, socket) => socket.destroy())
 
   return {
-    accept(info, socket) {
+    accept(info, socket, route) {
       const now = Date.now()
       const id = info?.lease_id
       const authority = info?.authority
@@ -416,7 +424,8 @@ export function createRelayTarget(ctx) {
         socket.destroy()
         return false
       }
-      bySocket.set(socket, lease)
+      // A lease survives failover. Only this incoming stream identifies the active route.
+      bySocket.set(socket, { lease, route: ['vpn', 'frp', 'hub', 'portal'].includes(route) ? route : 'unknown' })
       lease.sockets.add(socket)
       socket.on('error', () => socket.destroy())
       socket.once('close', () => lease.sockets.delete(socket))

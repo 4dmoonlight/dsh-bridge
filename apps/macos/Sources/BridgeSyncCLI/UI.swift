@@ -110,7 +110,8 @@ final class SessionModel: ObservableObject {
         busy = true
         defer { busy = false }
         let root = sessionsRoot ?? DSHReader.defaultRoot().path
-        let engine = SyncEngine(reader: DSHReader(root: URL(fileURLWithPath: (root as NSString).expandingTildeInPath)), client: client)
+        let reader = DSHReader(root: URL(fileURLWithPath: (root as NSString).expandingTildeInPath))
+        let engine = SyncEngine(reader: reader, client: client, checkpointURL: configStore.path.appendingPathExtension("sync.json"))
         do {
             let report = try await engine.push(limit: 50)
             status = "pushed \(report.pushed), skipped \(report.skipped), scanned \(report.scanned)"

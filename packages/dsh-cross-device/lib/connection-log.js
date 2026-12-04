@@ -6,7 +6,7 @@ export function connectionId(leaseId) {
   return createHash('sha256').update('bridge-log/1:' + leaseId).digest('hex').slice(0, 24)
 }
 
-const reasons = new Set(['timeout', 'refused', 'dns', 'unreachable', 'authentication', 'unavailable', 'cooldown', 'frp_slow', 'closed'])
+const reasons = new Set(['timeout', 'refused', 'dns', 'unreachable', 'authentication', 'unavailable', 'cooldown', 'frp_slow', 'vpn_unavailable', 'closed'])
 export function failureReason(error) {
   if (['relay_bad_certificate', 'device_not_paired', 'invalid_endpoint_proof', 'pair_handshake_failed'].includes(error?.message)) return 'authentication'
   if (error?.code === 'ETIMEDOUT' || ['frp_timeout', 'relay_timeout', 'relay_tls_timeout'].includes(error?.message)) return 'timeout'
@@ -25,7 +25,7 @@ export function connectionLog(directory, maxBytes = 1024 * 1024) {
     if (Number.isSafeInteger(seq) && seq >= 0) row.cursor_seq = seq
     if (Number.isSafeInteger(changed) && changed >= 0) row.changed_rows = changed
     if (leaseId) row.connection_id = connectionId(leaseId)
-    if (route === 'frp' || route === 'hub') row.route = route
+    if (route === 'vpn' || route === 'frp' || route === 'hub') row.route = route
     if (reasons.has(reason)) row.reason = reason
     if (Number.isFinite(elapsed)) row.elapsed_ms = Math.max(0, Math.round(elapsed))
     if (Number.isSafeInteger(failures)) row.consecutive_failures = failures

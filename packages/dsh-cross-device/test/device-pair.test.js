@@ -63,3 +63,32 @@ test('both paths enforce endpoint pins, active Google lease, grant binding and r
   await assert.rejects(dial(viewer, host, lease), 'closed lease cannot reconnect')
   assert.equal(streams, 0)
 })
+
+test('VPN is prepared before relay, pins both peers and falls back on an unavailable path', async t => {
+  const [host, viewer] = await Promise.all([createRelayCertificate(), createRelayCertificate()])
+  const abort = new AbortController()
+  t.after(() => abort.abort())
+  const service = createPairedHost({ certificate: host, peer: () => viewer, target: { accept() {} }, signal: abort.signal })
+  const port = await service.listen(0)
+  const lease = { lease_id: 'q'.repeat(32), viewer_id: 'viewer', expires_at: Date.now() + 60000,
+    authority: 'c'.repeat(32) + '.dsh-relay.localhost:40000', grant_hash: 'F'.repeat(43) }
+  service.add(lease)
+  const connectHost = async () => {
+    const raw = connect(port, '127.0.0.1')
+    await once(raw, 'connect')
+    return raw
+  }
+  let relayUses = 0
+  const history = {}
+  const common = { certificate: viewer, peer: host, lease, history, signal: abort.signal,
+    relay: async () => { relayUses++; return connectHost() } }
+  const direct = await dialPaired({ ...common, vpn: connectHost })
+  assert.equal(history.lastRoute, 'vpn')
+  assert.equal(relayUses, 0)
+  direct.destroy()
+  const fallback = await dialPaired({ ...common, vpn: async () => { throw Error('vpn_unavailable') } })
+  assert.equal(history.lastRoute, 'hub')
+  assert.equal(history.reason, 'vpn_unavailable')
+  assert.equal(relayUses, 1)
+  fallback.destroy()
+})

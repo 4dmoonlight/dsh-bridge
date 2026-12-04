@@ -74,6 +74,8 @@ Response:
 { "ok": true, "accepted": ["…"], "skipped": ["…"], "removed": ["…"], "cursor": 12 }
 ```
 Rules:
+- Identical normalized snapshots are acknowledged in `accepted` and omitted from `changed`. Only changed or deleted sessions cause persistence and notifications.
+- `GET /v1/sync/checkpoint` with the device token returns an opaque `checkpoint` for that device’s stored sessions. Sync replies include the checkpoint before and after the batch (`baseCheckpoint`, `checkpoint`). The Mac reuses confirmed file versions only while the Hub confirms the same checkpoint. A restart, deletion or another writer invalidates stale receipts. Older Hubs accept the usual snapshot uploads.
 - an incoming session with an older `updatedAt` than the stored one is **skipped**, not rejected;
 - a skipped session still counts as present in a full inventory;
 - the Hub publishes a batch to readers only after validation and successful persistence;
@@ -250,7 +252,7 @@ registration only when an older Hub explicitly rejects its registration shape.
 
 ### Read-only presence and session catch-up
 
-Both `GET /api/v1/web/relay/devices` and `GET /api/v1/sidebar` accept an optional `since` query. Each retains its original credential and device visibility rules. With `since=start` the server returns a full `devices` list, `mode:"snapshot"` and an opaque `cursor`. A recognized cursor returns `mode:"delta"`, `base`, the next `cursor`, updated device rows and ordered `members` with current presence. For the sidebar an updated row includes its complete session list. Remove devices absent from `members`. A Hub restart, unknown cursor or gap beyond the last 256 invalidations returns a new snapshot. Journals are bounded to 128 scopes. The plugin keeps a cursor per active credential and reads its initial snapshot after process restart. Legacy callers omitting `since` receive the original full response. No state feed accepts mutations.
+Both `GET /api/v1/web/relay/devices` and `GET /api/v1/sidebar` accept an optional `since` query. Each retains its original credential and device visibility rules. With `since=start` the server returns a full `devices` list, `mode:"snapshot"` and an opaque `cursor`. A recognized cursor returns `mode:"delta"`, `base`, the next `cursor`, updated device rows and ordered `members` with current presence. For the sidebar an updated row includes its complete session list. Remove devices absent from `members`. A Hub restart, unknown cursor or gap beyond the last 256 invalidations returns a new snapshot. Journals are bounded to 128 scopes. The plugin keeps a cursor per active credential and reads its initial snapshot after process restart. Legacy callers omitting `since` receive the original full response. No state feed accepts mutations. Steady Google presence heartbeats refresh the last-seen time without invalidating device details. Expiry is reflected in `members` on the next read. Session metadata sync acknowledges all accepted IDs and returns `changed` IDs and `empty_message_sessions` for accepted sessions with no stored messages. The latter allows the sender to recover a missing message prefix even if a previous acknowledgement was lost. Only changes invalidate the sidebar or emit session updates.
 
 ## Optional browser portal (additive)
 
@@ -278,3 +280,11 @@ The string `bridge/1` is sent in `/healthz`, `/v1/meta`, register and sync.
 A hub that does not understand a request's `protocol` answers
 `400 protocol_mismatch` rather than guessing. Adding optional fields is not a
 breaking change; removing or renaming one is.
+
+### Paired plugin LAN port negotiation
+
+A VPN viewer can open a short-lived, mutually pinned TLS control stream through the existing Hub relay for its active lease. The first 32 bytes identify the lease. For a negotiation request the next 32 bytes are SHA-256 of the ASCII domain `dsh-vpn-offer/2` followed by the ordinary binary lease binding. This preface does not admit any browser traffic.
+
+The 84-byte guest challenge consists of ASCII `DLN2`, 32 random bytes and the private target IP as ASCII padded to 48 bytes with zeroes. The host verifies the lease, viewer certificate and ownership of that address before binding port zero. It returns a 16-bit big-endian length and a JSON offer, at most 4096 bytes, containing `port`, `expires` in Unix milliseconds, `cert` and `signature`. The signature is RSA PKCS#1 v1.5 SHA-256 over the challenge followed by the port (uint16 BE) and expiry (uint64 BE). The DER certificate and signature use unpadded base64url.
+
+The VPN guest verifies the pinned device fingerprint, signature, expiry and its own fresh challenge. It connects only to its configured target through PPP. Both plugins then perform ordinary pinned TLS and lease admission on the direct connection. A pending listener accepts only its assigned lease and closes after successful admission, expiry, replacement, revocation or host shutdown. A viewer requiring this extension can still fall back to the existing carriers when its peer lacks support.

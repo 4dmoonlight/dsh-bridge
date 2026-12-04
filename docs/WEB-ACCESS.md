@@ -14,7 +14,7 @@ With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed unde
 
 For an independently managed frpc, set `DSH_BRIDGE_FRPC_MODE=external` and map your public TCP port to `127.0.0.1:51988` on the target. `DSH_BRIDGE_FRP_LOCAL_PORT` overrides this loopback port when multiple DSH profiles share a Mac. Forward only to the Bridge listener. The listener checks the active Google lease and paired device certificate before admitting any HTTP/2 streams. The raw DSH Web port and native credentials stay local.
 
-The Hub must be online for authorization on both paths. Automatic STCP gets a 1.2 s head start for visitor startup. Legacy TCP gets 350 ms. A failure starts Hub preparation immediately. A slow attempt can continue while the Hub also establishes mutual TLS. Only one path sends the lease admission preface. After two FRP failures or slow races, the Hub gets a 1.2 s head start for 30 s. Changing network interfaces or the endpoint resets that history. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
+The Hub must be online for authorization on all paths. A selected [private VPN](#private-vpn-lan-access) gets the first connection attempt. Automatic STCP gets a 1.2 s head start for visitor startup. Legacy TCP gets 350 ms. A failure starts Hub preparation immediately. A slow attempt can continue while the Hub also establishes mutual TLS. Only one path sends the lease admission preface. After two FRP failures or slow races, the Hub gets a 1.2 s head start for 30 s. Changing network interfaces or the endpoint resets that history. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
 
 ## Connection diagnostics
 
@@ -156,3 +156,25 @@ with Google without resetting their identity or legacy sync settings.
 - The old DSH Web invitation and direct URL APIs remain on the Hub for older
   clients, but never grant access to this new relay. Legacy iOS/macOS session
   sync is separate and unchanged.
+
+## Private VPN LAN access
+
+Both Macs use plugin 0.2.2 or later. On the target Mac, sign in with Google. The plugin allocates its LAN port only when an authenticated viewer asks to open that device. Upgrading a 0.2.1 target retires the fixed listener automatically. If a previous `vpn-lan.json` specified an interface, that restriction still applies. Its old port setting is ignored. A fresh target needs no configuration file.
+
+With plugin 0.2.3 on the viewing Mac, open **跨设备 → 管理 VPN 配置**. Click an existing profile to inspect or edit it, or choose **添加 VPN 配置**. Enter the gateway, account, shared secret and at least one paired Mac with its internal host or address. Choose a known device or enter its certificate fingerprint. Saving provisions or updates the local Lima guest. A connection-setting change restarts only that profile. Existing credential fields are write-only and can be left blank. Select a saved profile beside the intended device. The management calls require an authenticated owner at the local loopback DSH origin.
+
+On the viewing Mac, install Lima 2.x and run the following command from the checkout. Keep the input outside Git with mode 0600. The installer uses a dedicated Debian guest, a full PPP-capable kernel, strongSwan and xl2tpd. It registers the guest to start at login. In the private JSON provide `gateway`, `username`, `password`, `psk` and `targets`. Each target key is the full paired certificate SHA-256 fingerprint and its value is the internal hostname or private IP of that Mac. Obtain the target fingerprint from its pairing card through a trusted channel. Optional `ike_proposals` and `esp_proposals` use values supplied by the VPN administrator. The installer sends credentials on standard input to the guest. Its secret files are root-readable. Use an IP or a hostname resolvable inside the guest.
+
+```sh
+python3 scripts/vpn/install-profile.py work 'Office VPN' < "$HOME/.config/dsh-private/vpn.json"
+```
+
+For an existing 0.2.1 profile, run `python3 scripts/vpn/upgrade-profile.py work` on the viewing Mac after upgrading its plugin. The helper migrates the existing target using its saved device certificate fingerprint. The VPN credentials and PPP connection remain in place.
+
+Choose the profile beside the target computer, then open its Web view. The VPN guest generates a fresh challenge for its configured peer and resolves that peer’s internal address. Over an end-to-end encrypted Hub connection, the viewer asks the target to listen on that specific address. The target checks both device identity and lease, verifies that it owns the private address, and asks the OS for a free port. The guest checks the target’s signature, its own challenge and the offer expiry before connecting through PPP. The target closes its listener as soon as it admits the data connection. Unused offers expire within eight seconds. Lease cancellation, replacement and shutdown also release listeners.
+
+Browser data on a successful VPN connection flows directly between Macs. Discovery, lease authorization and the encrypted negotiation use the Hub. If VPN preparation fails, the plugin tries FRP first when available, with encrypted Hub fallback. The device row shows the actual data route. Older peers can still connect through the existing FRP/Hub paths.
+
+In a remote Web tab the Cross-device panel shows the route of the authenticated request stream. While visible, it refreshes every 15 seconds and after focus returns, including after a failover. An expired or unavailable route is never inferred from the selected VPN profile. The target serves only the view type and route at `GET /plugins/dsh-cross-device/view-context.json` after validating the view cookie. Device management remains local.
+
+Use `limactl autostart disable dsh-vpn-work` and `limactl stop dsh-vpn-work` to stop the example guest and disable startup at login. Selecting the empty option on a single device restores normal FRP/Hub routing for that peer.

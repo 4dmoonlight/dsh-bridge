@@ -8,12 +8,12 @@
  * - 卸载时清理定时器、路由和退避等待,不留残留
  */
 
-import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, watch } from 'node:fs'
 import { join } from 'node:path'
 import { homedir, hostname } from 'node:os'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { scanAllSessions, listSessionFiles, parseSessionFile } from './scan.js'
+import { scanAllSessions, sessionFileEntries, sessionFileEntry, parseSessionFile, SESSIONS_ROOT } from './scan.js'
 import { createHubClient } from './hub-client.js'
 import { stateReader } from './state-reader.js'
 import { connectionLog } from './connection-log.js'
@@ -106,6 +106,35 @@ export function apply(ctx) {
   let queued = []
   // 永久失败的版本在本进程内跳过，文件更新或重新加载后可重试。
   const rejectedFiles = new WeakSet()
+  let watcher
+  const changedFiles = new Set()
+  let needsScan = true
+  let lastScan = 0
+  let lastMetadataCheck = Date.now()
+  let dirty = false
+  function persist() {
+    if (!dirty) return
+    try {
+      writeJson(STATE_FILE, state)
+      dirty = false
+    } catch (err) {
+      needsScan = true
+      ctx.logger?.warn?.('cross-device: cannot save sync progress: ' + err.message)
+    }
+  }
+  function watchSessions() {
+    if (watcher) return
+    try {
+      watcher = watch(SESSIONS_ROOT, { recursive: true, persistent: false }, (_event, name) => {
+        const parts = typeof name === 'string' ? name.split('/') : []
+        if (parts.length < 3 || parts.includes('..')) needsScan = true
+        else if (!needsScan && parts.length === 3 && parts[2] === 'session.v4.jsonl.zstd') {
+          changedFiles.add(join(SESSIONS_ROOT, name))
+        }
+      })
+      watcher.on('error', () => { watcher?.close(); watcher = undefined; needsScan = true })
+    } catch { /* Without notifications the ordinary scan timer is the fallback. */ }
+  }
   let draining = false
   let backoffTimer = null
   let backoff = 1000
@@ -119,7 +148,10 @@ export function apply(ctx) {
     if (stopped) return
     queued = queued.filter((e) => e.key !== key)
     queued.push({ fn, tries: 0, key, fileVersion })
-    if (queued.length > 200) queued.shift()
+    if (queued.length > 200) {
+      queued.shift()
+      needsScan = true
+    }
     void drain()
   }
 
@@ -150,6 +182,7 @@ export function apply(ctx) {
           // 永久性错误或超过重试上限:丢弃这一条,避免队头永久阻塞后续同步
           if (permanent || entry.tries >= MAX_TRIES) {
             if (permanent) rejectedFiles.add(entry.fileVersion)
+            else needsScan = true
             queued = queued.filter((e) => e !== entry)
             backoff = 1000
             continue
@@ -160,6 +193,7 @@ export function apply(ctx) {
       }
     } finally {
       draining = false
+      persist()
     }
   }
 
@@ -176,101 +210,135 @@ export function apply(ctx) {
     }
   }
 
-  /** 换 hub 就必须重推:水位按 hub 地址隔离。 */
   function syncHubScope() {
-    if (state.hub_url !== config.hub_url) {
-      state.hub_url = config.hub_url
+    if (state.hub_url === config.hub_url && state.device_id === config.device_id) return
+    if (state.hub_url !== config.hub_url || state.device_id && state.device_id !== config.device_id) {
       state.sessions = {}
       state.files = {}
-      writeJson(STATE_FILE, state)
     }
+    state.hub_url = config.hub_url
+    state.device_id = config.device_id
+    queued = []
+    needsScan = dirty = true
+    persist()
   }
 
   let scanning = false
-
   async function scanAndPush() {
     if (stopped || scanning || !configured()) return
     scanning = true
     try {
       syncHubScope()
-      const files = listSessionFiles()
-      const metas = []
+      watchSessions()
+      const now = Date.now()
+      // Notifications coalesce bursts. A periodic inventory also covers missed filesystem events.
+      const reconcile = now - lastMetadataCheck >= 3600_000
+      const inventory = needsScan || !watcher || reconcile || now - lastScan >= 300_000
+      if (!inventory && !changedFiles.size) return
+      const entries = inventory ? sessionFileEntries() : [...changedFiles].map(sessionFileEntry).filter(Boolean)
+      changedFiles.clear()
+      needsScan = false
+      if (inventory) lastScan = now
+      const sessions = state.sessions
+      const current = () => !stopped && configured() && sessions === state.sessions
+      const metas = new Map()
       const pendingBySession = []
-
-      for (const file of files) {
-        let mtime = 0
-        try {
-          mtime = statSync(file).mtimeMs
-        } catch {
-          continue
-        }
-        const known = state.files[file]
-        const s = known && state.sessions[known.session_id]
-        // mtime 只能证明文件没变；观察到的最后一条消息也须已由 hub 确认。
-        // 旧缓存没有 lastSeq，升级后会重读一次，补发此前未确认的消息。
-        if (s && known.mtime === mtime && (known.lastSeq <= s.pushed ||
-            rejectedFiles.has(known) || queued.some(entry => entry.fileVersion === known))) {
-          metas.push({ session_id: known.session_id, title: s.title, updated_at: s.updated_at })
-          continue
-        }
-
-        const parsed = parseSessionFile(file)
-        if (!parsed) continue
-        state.files[file] = { mtime, session_id: parsed.session_id, lastSeq: parsed.messages.at(-1)?.seq ?? 0 }
-        const prev = state.sessions[parsed.session_id] || { pushed: 0 }
-        state.sessions[parsed.session_id] = {
-          pushed: prev.pushed || 0,
-          title: parsed.title,
-          updated_at: parsed.updated_at,
-        }
-        metas.push({ session_id: parsed.session_id, title: parsed.title, updated_at: parsed.updated_at })
-
-        const pending = parsed.messages.filter((m) => m.seq > (prev.pushed || 0))
-        if (!pending.length) continue
-        pendingBySession.push({ sid: parsed.session_id, pending, fileVersion: state.files[file] })
-      }
-
-      // 顺序很重要:会话必须先存在,消息才能推。否则服务端的 404 session_not_found
-      // 会被当作永久错误丢弃,新库上的会话就永远是空的。
-      if (metas.length) {
-        try {
-          await client.syncSessions({ device_id: config.device_id, sessions: metas })
-        } catch (err) {
-          ctx.logger?.warn?.('cross-device: metadata sync failed: ' + (err && err.message))
-          return // 元数据没成功就不要推消息,下一轮再来
-        }
-      }
-      if (stopped) return
-
-      for (const { sid, pending, fileVersion } of pendingBySession) {
-        const lastSeq = pending[pending.length - 1].seq
-        enqueue('msg:' + sid, fileVersion, async () => {
-          const result = await client.pushMessages(sid, {
-            device_id: config.device_id,
-            messages: pending.map((m) => ({
-              msg_id: m.msg_id,
-              role: m.role,
-              content: m.content,
-              created_at: m.created_at,
-            })),
-          })
-          // 服务端必须回执 inserted/duplicates 才推进水位;响应异常时宁可重推
-          if (!result || !Array.isArray(result.inserted) || !Array.isArray(result.duplicates)) {
-            throw new Error('invalid_push_response')
+      const reset = new Set()
+      for (const { file, mtime, ctime, size } of entries) {
+        let version = state.files[file]
+        let session = version && sessions[version.session_id]
+        const unchanged = session && version.mtime === mtime && version.ctime === ctime && version.size === size
+        const messagesHandled = unchanged && (version.lastSeq <= session.pushed || rejectedFiles.has(version) ||
+          queued.some(entry => entry.fileVersion === version))
+        if (!messagesHandled) {
+          const parsed = parseSessionFile(file)
+          if (!parsed) continue
+          const prev = sessions[parsed.session_id]
+          if (!unchanged || version.session_id !== parsed.session_id) {
+            version = { mtime, ctime, size, session_id: parsed.session_id, lastSeq: parsed.messages.at(-1)?.seq ?? 0 }
+            state.files[file] = version
+            dirty = true
           }
-          if (stopped) return
-          state.sessions[sid] = Object.assign({}, state.sessions[sid], { pushed: lastSeq })
-          writeJson(STATE_FILE, state)
+          if (!prev || prev.title !== parsed.title || prev.updated_at !== parsed.updated_at) {
+            sessions[parsed.session_id] = { pushed: prev?.pushed || 0, title: parsed.title, updated_at: parsed.updated_at }
+            dirty = true
+          }
+          session = sessions[parsed.session_id]
+          const pending = parsed.messages.filter(m => m.seq > session.pushed)
+          if (pending.length) pendingBySession.push({ sid: parsed.session_id, pending, version })
+        }
+        if (!session.confirmed || reconcile) {
+          metas.set(version.session_id, { session_id: version.session_id, title: session.title, updated_at: session.updated_at })
+        }
+      }
+
+      if (metas.size) {
+        const reply = await client.syncSessions({ device_id: config.device_id, sessions: [...metas.values()] })
+        if (!current()) return
+        if (!Array.isArray(reply?.accepted)) throw new Error('invalid_sync_response')
+        // A restored Hub can have the same URL but lack a previously confirmed session.
+        for (const id of reply.empty_message_sessions || []) {
+          if (metas.has(id) && sessions[id].pushed > 0) {
+            sessions[id] = { ...sessions[id], pushed: 0 }
+            needsScan = dirty = true
+            reset.add(id)
+          }
+        }
+        if (reset.size) {
+          queued = queued.filter(entry => !reset.has(entry.fileVersion.session_id))
+          for (const version of Object.values(state.files)) {
+            if (reset.has(version.session_id)) rejectedFiles.delete(version)
+          }
+        }
+        const accepted = new Set(reply.accepted)
+        for (const id of metas.keys()) {
+          const confirmed = accepted.has(id)
+          if (Boolean(sessions[id].confirmed) !== confirmed) {
+            sessions[id].confirmed = confirmed
+            dirty = true
+          }
+          if (!confirmed) needsScan = true
+        }
+      }
+      if (!current()) return
+      if (reconcile) lastMetadataCheck = now
+      for (const { sid, pending, version } of pendingBySession) {
+        if (reset.has(sid) || !sessions[sid].confirmed) continue
+        const record = sessions[sid]
+        enqueue('msg:' + sid, version, async () => {
+          if (!current() || sessions[sid] !== record) return
+          let result
+          try {
+            result = await client.pushMessages(sid, {
+              device_id: config.device_id,
+              messages: pending.map(({ msg_id, role, content, created_at }) => ({ msg_id, role, content, created_at })),
+            })
+          } catch (err) {
+            if (current() && sessions[sid] === record && err.status === 404) {
+              sessions[sid].confirmed = false
+              sessions[sid].pushed = 0
+              needsScan = dirty = true
+              return
+            }
+            throw err
+          }
+          if (!current() || sessions[sid] !== record) return
+          if (!Array.isArray(result?.inserted) || !Array.isArray(result.duplicates)) throw new Error('invalid_push_response')
+          const acknowledged = new Set([...result.inserted.map(row => row.msg_id), ...result.duplicates])
+          if (!pending.every(m => acknowledged.has(m.msg_id))) throw new Error('incomplete_push_response')
+          sessions[sid].pushed = Math.max(sessions[sid].pushed, pending.at(-1).seq)
+          dirty = true
         })
       }
-
-      writeJson(STATE_FILE, state)
     } catch (err) {
-      ctx.logger?.warn?.('cross-device: scan failed: ' + (err && err.message))
+      needsScan = true
+      ctx.logger?.warn?.('cross-device: sync failed: ' + err.message)
     } finally {
       scanning = false
+      persist()
     }
-  }  /* ── 给客户端半用的本机路由 ───────────────────────────────────────────── */
+  }
+  /* ── 给客户端半用的本机路由 ───────────────────────────────────────────── */
 
   function json(res, status, body) {
     const payload = Buffer.from(JSON.stringify(body), 'utf8')
@@ -344,7 +412,10 @@ export function apply(ctx) {
             if (typeof body.device_name === 'string' && body.device_name) config.device_name = body.device_name.trim()
             if (typeof body.enabled === 'boolean') config.enabled = body.enabled
             writeJson(CONFIG_FILE, config)
+            syncHubScope()
+            needsScan = true
             if (configured()) void beat()
+            else { watcher?.close(); watcher = undefined; queued = [] }
             json(res, 200, { ok: true, enabled: config.enabled })
           } catch (err) {
             json(res, 400, { error: { code: 'invalid_body', message: String(err && err.message) } })
@@ -514,6 +585,8 @@ export function apply(ctx) {
 
   ctx.effect(() => () => {
     stopped = true
+    watcher?.close()
+    persist()
     for (const t of timers) clearInterval(t)
     if (backoffTimer) clearTimeout(backoffTimer)
     backoffTimer = null

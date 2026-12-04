@@ -130,8 +130,16 @@ export function parseSessionFile(file) {
   }
 }
 
+export function sessionFileEntry(file) {
+  try {
+    const stat = statSync(file)
+    if (stat.isFile()) return { file, mtime: stat.mtimeMs, ctime: stat.ctimeMs, size: stat.size }
+  } catch { /* A file may disappear during enumeration or atomic replacement. */ }
+  return null
+}
+
 /** 列出所有会话文件路径。 */
-export function listSessionFiles(root = SESSIONS_ROOT) {
+export function sessionFileEntries(root = SESSIONS_ROOT) {
   const out = []
   let workspaces = []
   try {
@@ -151,14 +159,15 @@ export function listSessionFiles(root = SESSIONS_ROOT) {
     for (const s of sessions) {
       if (!s.isDirectory()) continue
       const file = join(wsDir, s.name, 'session.v4.jsonl.zstd')
-      try {
-        if (statSync(file).isFile()) out.push(file)
-      } catch {
-        /* 不是会话目录 */
-      }
+      const entry = sessionFileEntry(file)
+      if (entry) out.push(entry)
     }
   }
   return out
+}
+
+export function listSessionFiles(root = SESSIONS_ROOT) {
+  return sessionFileEntries(root).map(entry => entry.file)
 }
 
 /** 扫描全部会话(按 updated_at 倒序)。 */

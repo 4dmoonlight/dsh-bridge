@@ -48,6 +48,7 @@ public struct DSHReader {
         public var url: URL
         public var sessionId: String
         public var modified: Date
+        var version: SyncCheckpoint.Version?
     }
 
     public func sessionFiles(requireComplete: Bool = false) throws -> [SessionFile] {
@@ -77,8 +78,13 @@ public struct DSHReader {
                 }
                 guard let name else { continue }
                 let candidate = sessionDir.appendingPathComponent(name)
-                let modified = (try? candidate.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                files.append(SessionFile(url: candidate, sessionId: sessionDir.lastPathComponent, modified: modified))
+                let attrs = try? candidate.resourceValues(forKeys: [.contentModificationDateKey, .attributeModificationDateKey, .fileSizeKey])
+                var version: SyncCheckpoint.Version?
+                if let modified = attrs?.contentModificationDate, let changed = attrs?.attributeModificationDate, let size = attrs?.fileSize {
+                    version = .init(modified: modified, changed: changed, size: size)
+                }
+                files.append(SessionFile(url: candidate, sessionId: sessionDir.lastPathComponent,
+                                         modified: attrs?.contentModificationDate ?? .distantPast, version: version))
             }
         }
         return files.sorted { $0.modified > $1.modified }

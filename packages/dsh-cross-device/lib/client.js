@@ -14,6 +14,8 @@ window.__ModuleLoader__.load({
     const GOOGLE_ORIGIN = 'https://accounts.google.com'
     const GOOGLE_AUTH_PATH = '/o/oauth2/v2/auth'
     const STATUS_PATH = '/web/status'
+    const VIEW_CONTEXT = '/plugins/dsh-cross-device/view-context.json'
+    const VIEW_ROUTES = { vpn: 'VPN（局域网直连）', frp: 'FRP 中转', hub: 'Hub 中继', portal: 'Hub 中继（浏览器门户）' }
     const INITIAL = { value: null, loading: true, error: '' }
 
     const S = {
@@ -41,6 +43,19 @@ window.__ModuleLoader__.load({
     }
 
     const ERRORS = {
+      invalid_vpn_profile: '请检查配置名称、VPN 网关和用户名。',
+      invalid_vpn_targets: '每台目标 Mac 都需要有效的设备指纹和内网主机名或地址。',
+      invalid_vpn_credentials: '新增配置需要密码和 IPSec 预共享密钥。',
+      invalid_vpn_proposals: '请检查 IKE 和 ESP 算法；可使用 default 或管理员提供的算法列表。',
+      vpn_profile_conflict: '此配置已变更。请关闭编辑器，再次打开核对后保存。',
+      vpn_profile_busy: '此配置正在应用，请稍后再试。',
+      vpn_profile_missing: '本机找不到这份 VPN 配置。',
+      vpn_lima_required: '本机需要安装 Lima 才能运行插件专用 VPN。',
+      vpn_guest_unavailable: '无法读取或启动本机的 VPN 环境，请检查 Lima 和该配置的虚拟机。',
+      vpn_apply_failed: 'VPN 配置未能应用。请检查本机 VPN 环境后重试。',
+      vpn_restore_failed: '应用和恢复 VPN 配置均未完成，请检查本机 VPN 虚拟机。',
+      vpn_profile_permissions: 'VPN 配置目录的本机权限不正确。',
+      vpn_profile_path: '本机配置路径过长，无法创建 VPN 连接。',
       invalid_response: '本机 DSH 返回了无效的响应。',
       invalid_entry_url: '远端入口无效，已取消打开。',
       relay_not_ready: '中继尚未就绪，请稍后重试。',
@@ -84,7 +99,9 @@ window.__ModuleLoader__.load({
       web_not_enabled: '对方设备的远程连接尚未就绪。',
     }
 
+    const routeName = route => ({ frp: 'FRP', hub: 'Hub', vpn: 'VPN' })[route] || '未知'
     const routeReasons = {
+      vpn_unavailable: 'VPN 未连通',
       timeout: '连接超时', refused: '端口拒绝连接', dns: '域名解析失败', unreachable: '网络不可达',
       authentication: '设备认证失败', unavailable: '线路不可用', cooldown: 'FRP 暂缓重试', frp_slow: 'Hub 先就绪',
     }
@@ -100,13 +117,13 @@ window.__ModuleLoader__.load({
 
     async function request(route, signal, payload) {
       const post = payload !== undefined
-      const response = await fetch(API + route, {
+      const response = await fetch(route === VIEW_CONTEXT ? route : API + route, {
         method: post ? 'POST' : 'GET',
         headers: post ? { 'x-cross-device': '1', 'content-type': 'application/json' } : { 'x-cross-device': '1' },
         body: post ? JSON.stringify(payload) : undefined,
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
         // These routes require the real browser Origin even under a no-referrer document policy.
-        ...(([GOOGLE_START_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/') || route === '/web/revoke') ? { referrerPolicy: 'origin' } : null),
+        ...(([GOOGLE_START_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/') || (route === '/web/revoke' || route === '/web/vpn' || route.startsWith('/web/vpn/'))) ? { referrerPolicy: 'origin' } : null),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) {
@@ -178,10 +195,27 @@ window.__ModuleLoader__.load({
         control_error: typeof data.control_error === 'string' && data.control_error ? errorMessage({ message: data.control_error }) : '',
         frp_endpoint: typeof data.frp_endpoint === 'string' ? data.frp_endpoint : '',
         frp_local_port: data.frp_local_port || 51988,
+        vpn_profiles: google && Array.isArray(data.vpn_profiles) ? data.vpn_profiles : [],
         devices: google ? data.devices.filter((dev) => dev && typeof dev.device_id === 'string' && dev.device_id &&
           (dev.status === 'online' || dev.status === 'offline') && typeof dev.web_enabled === 'boolean')
-          .map(({ device_id, device_name, status, web_enabled, paired, account_device, enrolled_at, route, diagnostics }) => ({ device_id, device_name, status, web_enabled, account_device, enrolled_at, paired: paired === true, route, diagnostics })) : [],
+          .map(({ device_id, device_name, status, web_enabled, paired, account_device, enrolled_at, vpn_profile, route, diagnostics }) => ({ vpn_profile, device_id, device_name, status, web_enabled, account_device, enrolled_at, paired: paired === true, route, diagnostics })) : [],
       }
+    }
+
+    async function readPanel(signal) {
+      // Paired tabs and portal tabs both have a fresh 128-bit origin label.
+      // The origin is only a hint. The authenticated response confirms a remote view.
+      if (/^[a-f0-9]{32}\./.test(new URL(window.location.origin).hostname)) {
+        try {
+          const context = await request(VIEW_CONTEXT, signal)
+          if (context.view === 'remote') {
+            return { view: 'remote', route: Object.hasOwn(VIEW_ROUTES, context.route) ? context.route : null }
+          }
+        } catch (error) {
+          if (error.status !== 404 && error.message !== 'invalid_response') throw error
+        }
+      }
+      return statusValue(await request(STATUS_PATH, signal))
     }
 
     function closeTab(tab) {
@@ -215,18 +249,18 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [feedback, setFeedback] = useState(null)
       const panel = useRef(null)
+      const root = useRef(null)
 
       const refresh = useCallback(async () => {
         const instance = panel.current
-        if (!instance || instance.action || instance.load) return
+        if (!instance || instance.action || instance.load || !instance.visible || window.document?.hidden) return
         const controller = new AbortController()
         instance.load = controller
         const current = () => panel.current === instance && instance.load === controller
         setWeb((view) => ({ ...view, loading: true }))
         try {
-          const result = await request(STATUS_PATH, controller.signal)
+          const value = await readPanel(controller.signal)
           if (current()) {
-            const value = statusValue(result)
             setWeb({ value, loading: false, error: '' })
             if (value.login_provider === 'google') {
               setFeedback((feedback) => feedback?.scope === 'google' ? null : feedback)
@@ -240,16 +274,28 @@ window.__ModuleLoader__.load({
       }, [])
 
       useEffect(() => {
-        const instance = { load: null, action: null }
+        const instance = { load: null, action: null, visible: !window.IntersectionObserver || !root.current || root.current.getClientRects().length > 0 }
         panel.current = instance
         void refresh()
+        let observer
+        if (root.current && window.IntersectionObserver) {
+          observer = new window.IntersectionObserver(([entry]) => {
+            const wasVisible = instance.visible
+            instance.visible = entry.isIntersecting
+            if (!wasVisible && instance.visible) void refresh()
+          })
+          observer.observe(root.current)
+        }
         const timer = window.setInterval(() => void refresh(), 15000)
         const onFocus = () => { void refresh() }
+        window.document?.addEventListener('visibilitychange', onFocus)
         window.addEventListener('focus', onFocus)
         window.addEventListener('online', onFocus)
         return () => {
           panel.current = null
+          observer?.disconnect()
           window.clearInterval(timer)
+          window.document?.removeEventListener('visibilitychange', onFocus)
           window.removeEventListener('focus', onFocus)
           window.removeEventListener('online', onFocus)
           cancelLoad(instance)
@@ -286,7 +332,7 @@ window.__ModuleLoader__.load({
 
       const updateWeb = (change) => setWeb((view) => ({ ...view, value: change(view.value) }))
       const clearFeedback = (scope) => setFeedback((feedback) => feedback?.scope === scope ? null : feedback)
-      return { web, busy, feedback, refresh, run, updateWeb, clearFeedback }
+      return { root, web, busy, feedback, refresh, run, updateWeb, clearFeedback }
     }
 
     function button(text, props, primary = false) {
@@ -305,13 +351,96 @@ window.__ModuleLoader__.load({
     function deviceName(device) { return typeof device.device_name === 'string' && device.device_name ? device.device_name : '未命名设备' }
     function ready(device) { return device.status === 'online' && device.web_enabled === true && device.paired }
 
+    function VpnManager({ profiles, devices, run, busy, feedback, clearFeedback }) {
+      const [shown, setShown] = useState(false)
+      const [draft, setDraft] = useState(null)
+      const [peers, setPeers] = useState([])
+      const [applying, setApplying] = useState(false)
+      function close() { setDraft(null); clearFeedback('vpn') }
+      function edit(id) {
+        void run('vpn', async ({ controller }) => {
+          const { profile, peers } = await request('/web/vpn/detail', controller.signal, { id })
+          if (!profile || !Array.isArray(peers)) throw Error('invalid_response')
+          const rows = Object.entries(profile.targets).map(([pin, host]) => ({ pin, host }))
+          return () => {
+            setDraft({ ...profile, password: '', psk: '', rows: rows.length ? rows : [{ pin: '', host: '' }] })
+            setPeers(peers)
+            return {}
+          }
+        })
+      }
+      function change(key, value) { setDraft(old => ({ ...old, [key]: value })) }
+      function changeTarget(index, key, value) {
+        setDraft(old => ({ ...old, rows: old.rows.map((row, i) => i === index ? { ...row, [key]: value } : row) }))
+      }
+      function save() {
+        if (busy || !draft) return
+        void run('vpn', async ({ controller }) => {
+          const { rows, ...fields } = draft
+          const targets = {}
+          for (const { pin, host } of rows) {
+            const key = pin.trim().toLowerCase()
+            if (!/^[a-f0-9]{64}$/.test(key) || !host.trim() || Object.hasOwn(targets, key)) throw Error('invalid_vpn_targets')
+            targets[key] = host.trim()
+          }
+          setApplying(true)
+          try {
+            requireOk(await request('/web/vpn/save', controller.signal, { ...fields, targets }))
+          } finally { if (!controller.signal.aborted) setApplying(false) }
+          return () => { setDraft(null); return { text: 'VPN 配置已应用到这台 Mac。' } }
+        })
+      }
+      function input(label, key, options = {}) {
+        return field(label, { value: draft[key], disabled: busy, onChange: e => change(key, e.target.value), ...options })
+      }
+      return h('section', { style: S.section, 'aria-label': 'VPN 配置' },
+        button(shown ? '收起 VPN 配置' : '管理 VPN 配置', { disabled: busy,
+          'aria-expanded': shown, onClick: () => { close(); setShown(!shown) } }),
+        shown && !draft ? h('div', { style: S.form },
+          ...profiles.map(p => button(p.label + ' · 查看或编辑', { key: p.id, disabled: busy, onClick: () => edit(p.id) })),
+          button('添加 VPN 配置', { disabled: busy, onClick: () => edit('') })) : null,
+        shown && draft ? h('div', { style: S.form },
+          h('h3', { style: S.heading }, draft.revision ? '编辑 VPN 配置' : '添加 VPN 配置'),
+          input('配置名称', 'label', { maxLength: 80 }),
+          input('L2TP/IPSec 网关', 'gateway'), input('VPN 用户名', 'username'),
+          input('VPN 密码', 'password', { type: 'password', autoComplete: 'new-password' }),
+          input('IPSec 预共享密钥', 'psk', { type: 'password', autoComplete: 'new-password' }),
+          draft.revision ? h('p', { style: S.meta }, '密码和预共享密钥留空即可保留。') : null,
+          h('details', {}, h('summary', {}, 'IPSec 算法'), input('IKE 算法', 'ike_proposals'), input('ESP 算法', 'esp_proposals')),
+          h('h3', { style: S.heading }, '通过 VPN 直连的 Mac'),
+          ...draft.rows.map((row, index) => h('div', { key: index, style: S.form },
+            h('select', { 'aria-label': '选择已配对的 Mac', disabled: busy, value: peers.some(p => p.fingerprint === row.pin) ? row.pin : '',
+              onChange: e => changeTarget(index, 'pin', e.target.value) },
+              h('option', { value: '' }, '手动填写设备指纹'),
+              ...peers.map(p => h('option', { value: p.fingerprint, key: p.device_id },
+                devices.find(d => d.device_id === p.device_id)?.device_name || p.device_id))),
+            field('设备证书指纹（SHA-256）', { value: row.pin, maxLength: 64, disabled: busy, onChange: e => changeTarget(index, 'pin', e.target.value) }),
+            field('Mac 内网地址或主机名', { value: row.host, disabled: busy, onChange: e => changeTarget(index, 'host', e.target.value) }),
+            draft.rows.length > 1 ? button('移除此目标', { disabled: busy, onClick: () => change('rows', draft.rows.filter((_, i) => i !== index)) }) : null)),
+          button('添加目标 Mac', { disabled: busy || draft.rows.length >= 64, onClick: () => change('rows', [...draft.rows, { pin: '', host: '' }]) }),
+          h('p', { style: S.meta }, '设置仅保存在这台 Mac。首次创建需要下载 VPN 环境；更改网络设置会短暂重连这份 VPN。'),
+          button(applying ? '正在应用 VPN 配置…' : '保存并应用', { disabled: busy || !draft.label.trim() || !draft.gateway.trim() || !draft.username.trim() ||
+            (!draft.revision && (!draft.password || !draft.psk)) || draft.rows.some(r => !r.pin.trim() || !r.host.trim()), onClick: save }, true),
+          button('取消', { disabled: busy, onClick: close })) : null,
+        shown && feedback?.scope === 'vpn' && feedback.text ? message(feedback.text, feedback.error) : null)
+    }
+
     function DevicesPanel() {
-      const { web, busy, feedback, refresh, run, updateWeb, clearFeedback } = usePanelRequests()
+      const { root, web, busy, feedback, refresh, run, updateWeb, clearFeedback } = usePanelRequests()
       const [hub, setHub] = useState('')
       const [card, setCard] = useState('')
       const [peerCard, setPeerCard] = useState('')
       const [endpoint, setEndpoint] = useState(null)
       const data = web.value
+      if (data?.view === 'remote') {
+        return h('div', { ref: root, style: S.wrap }, h('div', { style: S.page },
+          h('h1', { style: S.heading }, '跨设备'),
+          h('section', { style: S.section, 'aria-label': '远程连接状态' },
+            h('h2', { style: S.heading }, '正在远程控制这台 Mac'),
+            message('当前连接线路：' + (web.error || !data.route ? '暂时无法确认' : VIEW_ROUTES[data.route])),
+            h('p', { style: S.meta }, '远程窗口仅显示连接状态。请回到发起连接的 Mac，在「跨设备」中管理设备和线路。'),
+            web.error ? button('重新获取线路', { disabled: web.loading, onClick: () => void refresh() }) : null)))
+      }
       const googleSignedIn = data?.login_provider === 'google'
       const statusError = web.error || data?.web_error || ''
       const devices = !statusError && googleSignedIn ? data.devices : []
@@ -393,6 +522,13 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function chooseVpn(device, profile) {
+        void run('web', async ({ controller }) => {
+          requireOk(await request('/web/vpn', controller.signal, { device_id: device.device_id, profile }))
+          return () => ({ text: '已保存，下次连接生效。' })
+        })
+      }
+
       function openDevice(device) {
         if (webDisabled || !devices.includes(device) || !ready(device)) return
         void run('web', async (action) => {
@@ -421,7 +557,7 @@ window.__ModuleLoader__.load({
         try { window.open(offer.href, '_blank', 'noopener,noreferrer') } catch { /* never expose the entry URL in an error */ }
       }
 
-      return h('div', { style: S.wrap }, h('div', { style: S.page },
+      return h('div', { ref: root, style: S.wrap }, h('div', { style: S.page },
         h('div', { style: S.head },
           h('h1', { style: { ...S.heading, fontSize: 15 } }, '跨设备'),
           button(web.loading ? '刷新中…' : '刷新', { disabled: busy || web.loading, onClick: () => void refresh() }),
@@ -453,6 +589,7 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', role: 'switch', checked: portalEnabled, disabled: portalDisabled, onChange: (event) => setPortalControl(event.target.checked === true) })),
           h('p', { style: S.meta }, '浏览器门户默认关闭，重启 DSH 后需重新开启。更改此设置会断开当前连接。'),
         ) : null,
+        googleSignedIn ? h(VpnManager, { profiles: data.vpn_profiles, devices: data.devices, run, busy, feedback, clearFeedback }) : null,
         googleSignedIn ? h('details', { style: S.section },
           h('summary', {}, '高级设置 · 旧版配对与手动 FRP'),
           field('本机 FRP 公网地址（可选）', { value: endpoint ?? data.frp_endpoint, placeholder: 'frp.example.com:6002',
@@ -473,10 +610,14 @@ window.__ModuleLoader__.load({
               h('span', { style: S.dot(device.status === 'online'), 'aria-hidden': true }),
               h('span', { style: S.name }, deviceName(device)),
               h('span', { style: S.tag }, device.status === 'online' ? '在线' : '离线'),
+              h('select', { 'aria-label': deviceName(device) + ' 的 VPN 配置', style: { ...S.btn, marginLeft: 'auto' },
+                disabled: busy, value: device.vpn_profile || '', onChange: e => chooseVpn(device, e.target.value) },
+                h('option', { value: '' }, '不使用 VPN'),
+                ...data.vpn_profiles.map(p => h('option', { key: p.id, value: p.id }, p.label))),
               !device.web_enabled ? h('span', { style: S.tag }, '远程连接未就绪') : null,
             ),
-            device.route ? message(device.route === 'frp' ? '当前线路：FRP · 端到端加密' : '当前线路：Hub · 端到端加密') : null,
-            device.diagnostics ? message('最近连接 ' + (device.diagnostics.last_route === 'frp' ? 'FRP' : 'Hub') + ' · ' + device.diagnostics.elapsed_ms + ' ms' +
+            device.route ? message('当前线路：' + routeName(device.route) + ' · 端到端加密') : null,
+            device.diagnostics ? message('最近连接 ' + routeName(device.diagnostics.last_route) + ' · ' + device.diagnostics.elapsed_ms + ' ms' +
               (device.diagnostics.fallback_reason ? ' · ' + (routeReasons[device.diagnostics.fallback_reason] || '线路切换') : '') +
               (device.diagnostics.connection_id ? ' · 日志编号 ' + device.diagnostics.connection_id : '')) : null,
             device.account_device && Date.now() - device.enrolled_at < 86400000 ? message('新加入的设备 · ' + deviceName(device)) : null,

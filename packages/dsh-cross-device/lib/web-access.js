@@ -1,6 +1,8 @@
 /** Google-bound discovery and automatic hosting for paired Macs. */
 import { createHubClient } from './hub-client.js'
 import { createGoogleWebLogin, GOOGLE_HANDOFF, serveGoogleHandoff } from './google-web.js'
+import { manageVpnProfile } from './vpn-manager.js'
+import { vpnProfiles, vpnDialer, vpnAddressFor } from './vpn.js'
 import { stateReader } from './state-reader.js'
 import { connectionLog } from './connection-log.js'
 import { createRelayController } from './relay-control.js'
@@ -86,6 +88,13 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       const updated = mergeEndpoint(known, endpoint, revision)
       if (updated !== known) saveIdentity({ ...current, paired_peers: current.paired_peers.map(p => p === known ? updated : p) })
       return updated
+    },
+    addressFor: address => vpnAddressFor(stateDirectory, address),
+    vpn(owner, peer) {
+      const identity = requireGoogleIdentity()
+      if (owner.token !== identity.token) throw failure('web_busy', 409)
+      const id = identity.vpn_routes?.find(r => r.device_id === peer.device_id)?.profile
+      if (id) return vpnDialer(vpnProfiles(stateDirectory).find(p => p.id === id), peer)
     },
     localPort: Number(process.env.DSH_BRIDGE_FRP_LOCAL_PORT || DEFAULT_FRP_LOCAL_PORT),
     frpRevision: () => identityOf(getConfig())?.frp_revision || 0,
@@ -197,6 +206,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       ...(relay.error() ? { control_error: errorCode({ message: relay.error() }) } : {}),
     })
     if (identity?.login_provider !== 'google') return { ...result, ...localControl() }
+    result.vpn_profiles = vpnProfiles(stateDirectory).map(({ id, label }) => ({ id, label }))
     let data
     try {
       data = await readDevices(JSON.stringify([identity.hub_url, identity.token]),
@@ -216,6 +226,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       typeof d.device_name === 'string' && (d.status === 'online' || d.status === 'offline'),
     ).map(d => ({
       device_id: d.device_id, device_name: d.device_name, status: d.status,
+      vpn_profile: identity.vpn_routes?.find(r => r.device_id === d.device_id)?.profile || '',
       web_enabled: d.web_enabled === true,
       account_device: Boolean(d.fingerprint), enrolled_at: d.enrolled_at,
       paired: !identity.blocked_peers?.includes(d.device_id) && (pairing.peer(d.device_id)
@@ -285,6 +296,35 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     }))
   }
 
+  register('/vpn/detail', 'POST', async (body, req) => {
+    requireLocalControl(req)
+    const current = requireGoogleIdentity()
+    const profile = await manageVpnProfile(stateDirectory, body, false)
+    const peers = (current.paired_peers || []).filter(p => !(current.blocked_peers || []).includes(p.device_id))
+      .map(({ device_id, fingerprint }) => ({ device_id, fingerprint }))
+    return { profile, peers }
+  })
+  register('/vpn/save', 'POST', (body, req) => {
+    requireLocalControl(req)
+    requireGoogleIdentity()
+    return manageVpnProfile(stateDirectory, body, true)
+  })
+  register('/vpn', 'POST', async (body, req) => {
+    requireLocalControl(req)
+    const identity = requireGoogleIdentity()
+    const id = body.device_id
+    if (typeof id !== 'string' || !DEVICE_ID.test(id) || id === identity.device_id) throw failure('invalid_device_id')
+    const profile = body.profile
+    if (profile !== '' && !vpnProfiles(stateDirectory).some(p => p.id === profile)) throw failure('invalid_vpn_profile')
+    const rows = await forDevice(identity, 'GET', '/relay/devices')
+    if (!rows?.devices?.some(d => d.device_id === id)) throw failure('device_not_found', 404)
+    const current = requireGoogleIdentity()
+    if (current.token !== identity.token) throw failure('web_busy', 409)
+    const routes = (current.vpn_routes || []).filter(r => r.device_id !== id)
+    if (profile) routes.push({ device_id: id, profile })
+    saveIdentity({ ...current, vpn_routes: routes })
+    return { ok: true }
+  }, true)
   register('/pair/card', 'POST', async (_body, req) => {
     requireLocalControl(req)
     const identity = requireGoogleIdentity()

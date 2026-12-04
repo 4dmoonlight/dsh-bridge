@@ -9,6 +9,7 @@ import { createRelayCertificate, relayClientTls, relayServerTls } from '../lib/r
 
 const ENTRY = '/dsh-relay-enter'
 const MUX = '/api/remote.mux'
+const CONTEXT = '/plugins/dsh-cross-device/view-context.json'
 const AUTHORITY = '11111111111111111111111111111111.dsh-relay.localhost:43421'
 const VIEWER = 'http://' + AUTHORITY
 const NATIVE_COOKIE = 'dsh-auth-native=fixture.signed-cookie'
@@ -104,8 +105,8 @@ async function setup(t) {
   const ingress = net.createServer(stream => {
     sockets.add(stream)
     stream.on('close', () => sockets.delete(stream))
-    const { lease, resolve, reject } = handshakes.shift()
-    relayServerTls(stream, certificate).then(socket => resolve({ accepted: target.accept(lease.info, socket), socket }), reject)
+    const { lease, route, resolve, reject } = handshakes.shift()
+    relayServerTls(stream, certificate).then(socket => resolve({ accepted: target.accept(lease.info, socket, route), socket }), reject)
   })
   const port = await listen(ingress)
   t.after(async () => {
@@ -113,15 +114,15 @@ async function setup(t) {
     for (const socket of sockets) socket.destroy()
     await Promise.all([new Promise(resolve => ingress.close(resolve)), new Promise(resolve => native.close(resolve))])
   })
-  async function open(lease, accepted = true) {
-    const server = new Promise((resolve, reject) => handshakes.push({ lease, resolve, reject }))
+  async function open(lease, accepted = true, route) {
+    const server = new Promise((resolve, reject) => handshakes.push({ lease, route, resolve, reject }))
     const client = relayClientTls(net.connect({ host: '127.0.0.1', port }), certificate.fingerprint)
     const [socket, admitted] = await Promise.all([client, server])
     assert.equal(admitted.accepted, accepted)
     return { socket, serverSocket: admitted.socket }
   }
-  async function request(lease, method, path, { headers = {}, body = '', raw = '' } = {}) {
-    const { socket } = await open(lease)
+  async function request(lease, method, path, { headers = {}, body = '', raw = '', route } = {}) {
+    const { socket } = await open(lease, true, route)
     const complete = readClosed(socket)
     const outgoing = { Host: lease.info.authority, Connection: 'close', ...headers }
     if (body && !outgoing['Transfer-Encoding']) outgoing['Content-Length'] ??= Buffer.byteLength(body)
@@ -166,6 +167,23 @@ async function redeem(f, lease) {
   assert.ok(!entered.raw.includes(NATIVE_COOKIE) && !entered.raw.includes(LAUNCH_TOKEN) && !entered.raw.includes(lease.grant))
   return issued.split(';')[0]
 }
+
+test('authenticated view reports only the route of this stream across failover', async t => {
+  const f = await setup(t)
+  const lease = createLease()
+  assert.equal((await f.request(lease, 'GET', CONTEXT)).status, 401)
+  const headers = { Cookie: await redeem(f, lease), 'X-Route': 'forged' }
+  for (const route of ['vpn', 'frp', 'hub', 'portal', undefined]) {
+    const reply = await f.request(lease, 'GET', CONTEXT + '?route=forged', { headers, route })
+    assert.equal(reply.status, 200)
+    assert.equal(reply.headers['cache-control'], 'no-store')
+    assert.deepEqual(JSON.parse(reply.raw.split('\r\n\r\n')[1]), { view: 'remote', route: route ?? 'unknown' })
+  }
+  assert.equal((await f.request(lease, 'GET', CONTEXT, { headers: { ...headers, 'Sec-Fetch-Site': 'cross-site' } })).status, 403)
+  assert.equal((await f.request(lease, 'POST', CONTEXT, { headers })).status, 405)
+  assert.equal((await f.request(lease, 'GET', '/api/cross-device/web/status', { headers })).status, 404)
+  assert.equal(f.seen.length, 0)
+})
 
 test('entry only redeems a bounded same-origin grant once, across TLS sockets', { timeout: 10_000 }, async t => {
   const f = await setup(t)

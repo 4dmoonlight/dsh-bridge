@@ -56,13 +56,15 @@ export function createWebApi({ db, instanceToken, stateHistory, bodyLimit = WEB_
         failedClaims.push(now);
         throw new HttpError(404, 'pairing_code_invalid', 'code is wrong, used, or expired');
       }
+      if (deviceId) stateHistory?.touch(db.findGoogleSubject(deviceId), deviceId);
       sendJson(res, 200, identity);
     }],
     ['POST /presence', async (req, res, token) => {
       const deviceId = requireWeb(token);
       const body = await bodyOf(req);
-      db.publishPresence(deviceId, requiredString(body, 'device_name'), webOrigin(body.web_url));
-      stateHistory?.touch(db.findGoogleSubject(deviceId), deviceId);
+      if (db.publishPresence(deviceId, requiredString(body, 'device_name'), webOrigin(body.web_url))) {
+        stateHistory?.touch(db.findGoogleSubject(deviceId), deviceId);
+      }
       sendJson(res, 200, { ok: true });
     }],
     ['GET /devices', (req, res, token) => {

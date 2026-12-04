@@ -149,7 +149,7 @@ export function createApiV1(options) {
 
       const known = db.getDevice(deviceId);
       const device = db.upsertDevice({ deviceId, deviceName, platform });
-      stateHistory.touch('sidebar', known ? null : deviceId);
+      if (!known) stateHistory.touch('sidebar', deviceId);
       ws.broadcast({
         type: 'device_updated',
         device_id: device.device_id,
@@ -180,8 +180,8 @@ export function createApiV1(options) {
       });
 
       const result = db.syncSessions({ deviceId, sessions });
-      if (result.accepted.length) stateHistory.touch('sidebar', deviceId);
-      for (const sessionId of result.accepted) {
+      if (result.changed.length) stateHistory.touch('sidebar', deviceId);
+      for (const sessionId of result.changed) {
         const session = db.getSession(sessionId);
         if (!session) continue;
         ws.broadcast({

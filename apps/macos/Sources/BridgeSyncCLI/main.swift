@@ -117,7 +117,7 @@ func makeEngine(_ options: Options, config: MacConfig, store: ConfigStore, env: 
         ?? DSHReader.defaultRoot().path
     let reader = DSHReader(root: URL(fileURLWithPath: expand(rootPath)))
     let client = try store.client(for: config, timeout: 45)
-    return SyncEngine(reader: reader, client: client)
+    return SyncEngine(reader: reader, client: client, checkpointURL: store.path.appendingPathExtension("sync.json"))
 }
 
 let environment = ProcessInfo.processInfo.environment

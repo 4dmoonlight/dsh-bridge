@@ -98,6 +98,19 @@ for i in range(51):
 PY
 "$BIN" register --hub "http://127.0.0.1:$PORT" --token "$TOKEN" --name e2e-full --config "$FULL_CONFIG"
 "$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --limit 51
+"$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --limit 51 --json \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); assert (r["pushed"],r["skipped"],r["scanned"]) == (0,51,51), r'
+python3 - "$INVENTORY/workspace/full-session-10/session.v4.jsonl" <<'PYEDIT'
+import json, sys
+with open(sys.argv[1], 'a') as f:
+    f.write('\n' + json.dumps({'type':'session/title','time':1767225610000,'data':{'title':'Edited'}}))
+PYEDIT
+"$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --limit 51 --json \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); assert (r["pushed"],r["skipped"]) == (1,50), r'
+# Deletions performed outside this Mac invalidate previously confirmed file versions.
+curl -fsS -X DELETE -H "authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/v1/sessions/full-session-0" >/dev/null
+"$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --limit 51 >/dev/null
+curl -fsS -H "authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/v1/sessions/full-session-0" >/dev/null
 "$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --full --json \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["scanned"] == 51 and r["removed"] == 0, r'
 if "$BIN" push --sessions-dir "$INVENTORY" --config "$FULL_CONFIG" --full --limit 2; then

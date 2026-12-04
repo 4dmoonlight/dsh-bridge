@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -105,7 +105,7 @@ function fixture(t, loginProvider = 'google', pairWrites = false) {
   })
 
   return {
-    restart, wire, hubRequests,
+    restart, wire, hubRequests, directory,
     setDevices: create => { devices = create },
     setHostRegistrationAvailable: value => { hostRegistrationAvailable = value },
     async call(path, body, options = {}) {
@@ -293,4 +293,37 @@ test('pairing is local, Google scoped and requires explicit removal before a key
   assert.deepEqual(await bridge.call('pair/peer', { device_id: 'peer', remove: true }), ok)
   assert.equal((await bridge.call('status')).body.devices[0].paired, false)
   assert.deepEqual(await bridge.call('pair/peer', enroll(replacement)), ok)
+})
+
+test('VPN preferences stay local, require a current owner origin, and survive restart', async t => {
+  const bridge = fixture(t, 'google', true)
+  const dir = join(bridge.directory, 'vpn', 'office')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  writeFileSync(join(dir, 'profile.json'), JSON.stringify({ label: 'Office', private_field: 'never-export' }))
+  const device = { device_id: 'peer', device_name: 'Mac', status: 'offline', web_enabled: false }
+  bridge.setDevices(() => ({ devices: [device] }))
+  const body = { device_id: 'peer', profile: 'office' }
+  assert.equal((await bridge.call('vpn', body, { origin: 'https://other.example.test' })).status, 403)
+  assert.equal((await bridge.call('vpn', body, { owner: false })).status, 403)
+  assert.equal((await bridge.call('vpn', { ...body, profile: '../invalid' })).status, 400)
+  assert.equal((await bridge.call('vpn', { ...body, device_id: 'unknown' })).status, 404)
+  assert.deepEqual(await bridge.call('vpn', body), ok)
+  bridge.restart()
+  const { body: status } = await bridge.call('status')
+  assert.deepEqual(status.vpn_profiles, [{ id: 'office', label: 'Office' }])
+  assert.equal(status.devices[0].vpn_profile, 'office')
+  assert.deepEqual(await bridge.call('vpn', { ...body, profile: '' }), ok)
+  assert.equal((await bridge.call('status')).body.devices[0].vpn_profile, '')
+})
+
+test('VPN management requires a physical signed-in owner and never sends profile details to the Hub', async t => {
+  const bridge = fixture(t)
+  for (const path of ['vpn/detail', 'vpn/save']) {
+    assert.equal((await bridge.call(path, { id: '' }, { origin: 'https://other.example.test' })).status, 403)
+    assert.equal((await bridge.call(path, { id: '' }, { owner: false })).status, 403)
+  }
+  const fresh = await bridge.call('vpn/detail', { id: '' })
+  assert.equal(fresh.status, 200); assert.match(fresh.body.profile.id, /^vpn-[a-f0-9]{10}$/)
+  assert.equal('password' in fresh.body.profile || 'psk' in fresh.body.profile, false)
+  assert.equal((await bridge.call('vpn/detail', { id: '../x' })).status, 400)
 })

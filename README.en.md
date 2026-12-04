@@ -60,9 +60,17 @@ Verify:
 
 GUI: `~/.local/bin/dsh-bridge ui`.
 
+With session sync enabled, the plugin coalesces filesystem changes and periodically checks the inventory. A normal Mac push checks its device checkpoint with the Hub and skips reading and uploading confirmed, unchanged files. Explicit `--full` still reads the complete inventory. The device panel pauses background refreshes and reads current status when visible again.
+
 ## Open remote DSH in the browser
 
 Install the deployment plugin on both Macs, sign in with the same Google account and click **打开 Web** beside the online device. Plugins automatically pin device certificates and prefer private FRP (STCP) when enabled, with encrypted Hub fallback. The device list marks new enrollments and supports immediate device revocation. [Setup and diagnostics](docs/WEB-ACCESS.md)
+
+Each remote computer has a VPN menu on the viewing Mac. Selecting a local profile prefers its private encrypted LAN endpoint, with FRP and Hub as fallbacks. The peers negotiate a one-use port when you open a device. See [private VPN access](docs/WEB-ACCESS.md#private-vpn-lan-access).
+
+The Cross-device panel in a remote Web tab shows the route carrying that session. Use the viewing Mac to manage pairing, VPN selection and device revocation.
+
+On the viewing Mac, open **跨设备 → 管理 VPN 配置** to view, add or edit local L2TP/IPSec profiles and their target Macs. Leave the password and shared secret blank when editing to retain them.
 
 An optional Hub portal lets a phone or another computer connect with Google
 using only a browser. The target must opt in separately, and the server can
@@ -126,7 +134,7 @@ node scripts/e2e-web.mjs --portal  # browser-only, native WebSocket and revocati
 ## Limits
 
 - Legacy session sync does not transfer terminals, files, attachments or model
-  settings. Remote DSH Web uses the capabilities DSH provides; paired Mac Web traffic uses end-to-end encryption over FRP or the Hub.
+  settings. Remote DSH Web uses the capabilities DSH provides; paired Mac Web traffic uses end-to-end encryption over a private VPN, FRP or the Hub.
 - Session sync is single-tenant: every valid sync token reads every stored
   session. Web-device credentials do not grant this access.
 - Session-sync snapshots are stored in plaintext (2000 messages

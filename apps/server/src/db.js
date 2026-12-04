@@ -160,7 +160,6 @@ export class HubDb {
             ELSE sessions.updated_at
           END
         -- 归属不可被覆盖:否则 B 用自己合法的凭据提交 A 的 session_id 就能抢走会话。
-        -- 条件不成立时 changes=0,由 syncSessions 记为 rejected。
         WHERE sessions.device_id = excluded.device_id
       `),
       getSession: this.database.prepare('SELECT * FROM sessions WHERE session_id = ?'),
@@ -247,8 +246,7 @@ export class HubDb {
   }
 
   /**
-   * Upsert session metadata. Replaying the same batch is a no-op apart from
-   * touching the same rows; latest_seq is never lowered.
+   * Acknowledge owned metadata even on replay. Only changed rows are written.
    * @param {{deviceId: string, sessions: Array<{session_id: string, title?: string, updated_at?: string}>}} input
    */
   syncSessions(input) {
@@ -256,6 +254,8 @@ export class HubDb {
     const accepted = [];
     const rejected = [];
     const seen = new Set();
+    const changed = new Set();
+    const emptyMessageSessions = new Set();
 
     this.database.exec('BEGIN IMMEDIATE');
     try {
@@ -263,12 +263,16 @@ export class HubDb {
         const sessionId = session.session_id;
         const title = clipText(typeof session.title === 'string' ? session.title : '', SESSION_TITLE_LIMIT);
         const updatedAt = normalizeIso(session.updated_at, now);
-        const result = this.statements.upsertSession.run(sessionId, input.deviceId, title, updatedAt);
-        if (Number(result.changes) === 0) {
-          // 会话已存在且属于别的设备,拒绝而不是静默覆盖。
+        const existing = this.statements.getSession.get(sessionId);
+        if (existing && existing.device_id !== input.deviceId) {
           if (!rejected.includes(sessionId)) rejected.push(sessionId);
           continue;
         }
+        if (!existing || existing.title !== title || (session.updated_at !== undefined && updatedAt > existing.updated_at)) {
+          this.statements.upsertSession.run(sessionId, input.deviceId, title, updatedAt);
+          changed.add(sessionId);
+        }
+        if (!existing?.latest_seq) emptyMessageSessions.add(sessionId);
         if (!seen.has(sessionId)) {
           seen.add(sessionId);
           accepted.push(sessionId);
@@ -280,7 +284,7 @@ export class HubDb {
       throw error;
     }
 
-    return { accepted, updated: accepted.length, rejected };
+    return { accepted, updated: accepted.length, rejected, changed: [...changed], empty_message_sessions: [...emptyMessageSessions] };
   }
 
   /** @param {string} sessionId */
