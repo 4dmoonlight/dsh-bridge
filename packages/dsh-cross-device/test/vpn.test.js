@@ -32,10 +32,12 @@ async function tcp(port) {
 
 test('on-demand offer is bound to the lease, signed for the guest, and closed on admission or fallback', async t => {
   const [host, viewer] = await Promise.all([createRelayCertificate(), createRelayCertificate()])
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   const abort = new AbortController()
   const lease = { lease_id: 'L'.repeat(32), viewer_id: 'viewer', expires_at: Date.now() + 60000,
-    authority: 'c'.repeat(32) + '.dsh-relay.localhost:40000', grant_hash: 'F'.repeat(43) }
-  const service = createPairedHost({ certificate: host, peer: () => viewer, target: { accept() {} }, signal: abort.signal,
+    authority: 'c'.repeat(32) + '.dsh-relay.localhost:40000', grant_hash: 'F'.repeat(43),
+    renewable: true, viewer_fingerprint: viewer.fingerprint }
+  const service = createPairedHost({ certificate: host, peer: () => viewer, target: { accept() {}, renew: () => true }, signal: abort.signal,
     addressFor(address) { assert.equal(address, '10.0.0.2'); return '127.0.0.1' } })
   service.add(lease)
   const hub = createServer(raw => { void service.accept(raw, lease.lease_id) })
@@ -45,7 +47,12 @@ test('on-demand offer is bound to the lease, signed for the guest, and closed on
   const frpPort = await service.listen(0)
   const history = {}
   let port, previousNonce
-  for (const fallback of [false, true]) {
+  for (const phase of ['initial', 'renewed', 'fallback']) {
+    if (phase === 'renewed') {
+      assert.equal(service.renew(lease.lease_id, lease.expires_at + 60_000), true)
+      t.mock.timers.setTime(lease.expires_at + 1)
+    }
+    const fallback = phase === 'fallback'
     const result = await dialPaired({ certificate: viewer, peer: host, lease, history, signal: abort.signal,
       relay: () => tcp(hub.address().port), stcp: () => tcp(frpPort),
       vpn: async (_, negotiate) => {

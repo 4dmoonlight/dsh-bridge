@@ -30,6 +30,7 @@ export function createPairedHost({ certificate, peer, target, signal, addressFor
     clearTimeout(lease.timer)
     lease.offer?.close()
     lease.socket?.destroy()
+    target.closeLease?.(id)
   }
   signal.addEventListener('abort', () => {
     for (const listener of listeners) listener.close()
@@ -54,7 +55,7 @@ export function createPairedHost({ certificate, peer, target, signal, addressFor
           peer(lease.info.viewer_id)?.fingerprint !== fingerprint || offer && lease.offer !== offer) {
         throw relayError('device_not_paired', 403)
       }
-      const proof = binding(lease.info)
+      const proof = lease.binding
       if (route === 'hub' && expectedLease === id && header.subarray(32).equals(offerBinding(proof))) {
         const hello = await readBytes(tls, HELLO_SIZE)
         if (signal.aborted || leases.get(id) !== lease || peer(lease.info.viewer_id)?.fingerprint !== fingerprint ||
@@ -102,11 +103,23 @@ export function createPairedHost({ certificate, peer, target, signal, addressFor
     },
     accept,
     closeLease,
+    renew(id, expires) {
+      const lease = leases.get(id)
+      if (!lease?.info.renewable || lease.info.expires_at <= Date.now() ||
+          peer(lease.info.viewer_id)?.fingerprint !== lease.info.viewer_fingerprint ||
+          !target.renew(id, expires)) return false
+      clearTimeout(lease.timer)
+      lease.info.expires_at = expires
+      lease.timer = setTimeout(() => closeLease(id), expires - Date.now())
+      lease.timer.unref()
+      return true
+    },
     add(info) {
       if (!LEASE.test(info.lease_id) || !peer(info.viewer_id) || signal.aborted || leases.has(info.lease_id) || leases.size >= 16) return
       const timer = setTimeout(() => closeLease(info.lease_id), Math.max(0, info.expires_at - Date.now()))
       timer.unref()
-      leases.set(info.lease_id, { info, timer, socket: null })
+      // Keep the original TLS admission binding stable across renewals and route changes.
+      leases.set(info.lease_id, { info: { ...info }, binding: binding(info), timer, socket: null })
       return true
     },
   }

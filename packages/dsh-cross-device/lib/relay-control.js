@@ -172,6 +172,7 @@ export function createRelayController(ctx, pairing) {
       }
       await registerRelayHost(current.identity.hub, current.identity.token, certificate.fingerprint, {
         portalAccess: current.portalAccess, paired: Boolean(pairing), stcp: Boolean(registration?.stcp), accountEvents: registration?.enrolled === true,
+        leaseRenewal: registration?.lease_renewal === true,
         signal: abort.signal,
         onFrame(frame, ws) {
           if (control !== current || abort.signal.aborted) return
@@ -193,6 +194,11 @@ export function createRelayController(ctx, pairing) {
           }
           if (pairing && frame.type === 'paired_close' && ID.test(frame.lease_id)) {
             current.pairedHost.closeLease(frame.lease_id)
+            return
+          }
+          if (pairing && frame.type === 'paired_renew' && ID.test(frame.lease_id) && validExpiry(frame.expires_at)) {
+            const accepted = current.pairedHost.renew(frame.lease_id, frame.expires_at)
+            ws.send(JSON.stringify({ type: 'paired_renew_ack', lease_id: frame.lease_id, expires_at: frame.expires_at, accepted }))
             return
           }
           if (!validIncoming(frame)) throw relayError('relay_protocol_error')
@@ -237,6 +243,7 @@ export function createRelayController(ctx, pairing) {
   function enable(identity) {
     if (closed) throw relayError('relay_closed')
     if (hasControlIdentity(identity)) return
+    if (control) for (const release of views) release()
     startControl(identity, false)
   }
 
@@ -249,7 +256,7 @@ export function createRelayController(ctx, pairing) {
     if (control.portalAccess !== enabled) startControl(identity, enabled)
   }
 
-  async function open(identity, deviceId, requestLease, closeLease) {
+  async function open(identity, deviceId, requestLease, closeLease, renewLease) {
     if (closed) throw relayError('relay_closed')
     let peer = pairing?.peer(deviceId)
     if (pairing && !peer && !pairing.trust) throw relayError('device_not_paired', 403)
@@ -263,7 +270,43 @@ export function createRelayController(ctx, pairing) {
     const controller = new AbortController()
     setMaxListeners(MAX_CONNECTIONS + 2, controller.signal)
     const sockets = new Set()
-    let lease, mux, timer, idleTimer, destroyed = false
+    let lease, mux, timer, idleTimer, renewTimer, expiresAt, renewAt, renewing = false, destroyed = false
+    function scheduleExpiry(expires) {
+      expiresAt = expires
+      const remaining = expiresAt - Date.now()
+      clearTimeout(timer)
+      timer = setTimeout(release, Math.min(MAX_LEASE_MS, Math.max(0, remaining)))
+      timer.unref()
+      // Leave room for a slow Hub request or a transient outage before the hard deadline.
+      renewAt = expiresAt - Math.min(5 * 60_000, remaining / 3)
+      scheduleRenewal()
+    }
+    function scheduleRenewal() {
+      if (destroyed || renewing || renewTimer || !sockets.size || !pairing || !lease?.renewable || !renewLease) return
+      renewTimer = setTimeout(renew, Math.max(0, renewAt - Date.now()))
+      renewTimer.unref()
+    }
+    async function renew() {
+      renewTimer = null
+      if (destroyed || !sockets.size || Date.now() >= expiresAt) return
+      renewing = true
+      try {
+        if (pairing.peer(deviceId)?.fingerprint !== peer.fingerprint) return release()
+        const next = await renewLease({ lease_id: lease.lease_id, expires_at: expiresAt })
+        if (destroyed) return
+        if (Date.now() >= expiresAt || next?.lease_id !== lease.lease_id || !validExpiry(next.expires_at) || next.expires_at <= expiresAt) return release()
+        scheduleExpiry(next.expires_at)
+        log('view.renewed', { leaseId: lease.lease_id })
+      } catch (error) {
+        if (destroyed) return
+        log('view.renew_failed', { leaseId: lease.lease_id, reason: failureReason(error) })
+        if ([401, 403, 404].includes(error.status) || error.message === 'lease_changed') return release()
+        renewAt = Date.now() + Math.min(10_000, Math.max(100, (expiresAt - Date.now()) / 3))
+      } finally {
+        renewing = false
+        scheduleRenewal()
+      }
+    }
     function idleCheck() {
       if (destroyed || !lease || sockets.size) return
       clearTimeout(idleTimer)
@@ -272,11 +315,12 @@ export function createRelayController(ctx, pairing) {
     }
     function acceptBrowser(source) {
       source.on('error', () => {})
-      if (!lease || controller.signal.aborted || Date.now() >= lease.expires_at || sockets.size >= MAX_CONNECTIONS) {
+      if (!lease || controller.signal.aborted || Date.now() >= expiresAt || sockets.size >= MAX_CONNECTIONS) {
         source.destroy()
         return
       }
       sockets.add(source)
+      scheduleRenewal()
       clearTimeout(idleTimer)
       source.setNoDelay(true)
       const session = new AbortController()
@@ -326,6 +370,7 @@ export function createRelayController(ctx, pairing) {
       destroyed = true
       views.delete(release)
       clearTimeout(timer)
+      clearTimeout(renewTimer)
       clearTimeout(idleTimer)
       controller.abort()
       mux?.close()
@@ -388,8 +433,7 @@ export function createRelayController(ctx, pairing) {
         }
         return relayClientTls(await relay(), lease.fingerprint)
       })
-      timer = setTimeout(release, Math.min(MAX_LEASE_MS, Math.max(0, lease.expires_at - Date.now())))
-      timer.unref?.()
+      scheduleExpiry(lease.expires_at)
       if (pairing) await mux.ready()
       controller.signal.throwIfAborted()
       idleCheck()

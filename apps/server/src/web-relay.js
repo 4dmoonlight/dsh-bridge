@@ -237,10 +237,11 @@ export class WebRelay {
   async handleHttp(req, res, url) {
     const list = req.method === 'GET' && url.pathname === RELAY_PATH + '/devices';
     const open = req.method === 'POST' && url.pathname === RELAY_PATH + '/open';
+    const renew = req.method === 'POST' && url.pathname === RELAY_PATH + '/renew';
     const close = req.method === 'POST' && url.pathname === RELAY_PATH + '/close';
     const enroll = req.method === 'POST' && url.pathname === RELAY_PATH + '/enroll';
     const revoke = req.method === 'POST' && url.pathname === RELAY_PATH + '/revoke';
-    if (!list && !open && !close && !enroll && !revoke) throw new HttpError(404, 'not_found');
+    if (!list && !open && !renew && !close && !enroll && !revoke) throw new HttpError(404, 'not_found');
     if (url.searchParams.has('token') || url.searchParams.has('access_token')) throw new HttpError(401, 'unauthorized');
     if (this.closed) throw new HttpError(503, 'server_closed');
     const token = bearerOf(req);
@@ -268,7 +269,7 @@ export class WebRelay {
           }
         }
       }
-      return sendJson(res, 200, { enrolled: true, stcp: this.stcp?.host(identity.device_id) });
+      return sendJson(res, 200, { enrolled: true, lease_renewal: true, stcp: this.stcp?.host(identity.device_id) });
     }
     if (revoke) {
       if (!hasKeys(body, 'device_id') || typeof body.device_id !== 'string' || body.device_id === identity.device_id) throw new HttpError(400, 'invalid_device_id');
@@ -289,10 +290,20 @@ export class WebRelay {
       }
       return sendJson(res, 200, { closed: true });
     }
+    if (renew) {
+      if (!hasKeys(body, 'lease_id', 'expires_at') || !validId(body.lease_id) || !Number.isSafeInteger(body.expires_at)) {
+        throw new HttpError(400, 'invalid_body');
+      }
+      const lease = this.leases.get(body.lease_id);
+      if (!lease?.renewable || lease.viewer.device_id !== identity.device_id ||
+          lease.viewer.subject_hash !== identity.subject_hash || !this.#liveLease(lease)) throw new HttpError(404, 'lease_not_found');
+      const expires = await this.#renew(lease, body.expires_at);
+      return sendJson(res, 200, { lease_id: lease.id, expires_at: expires });
+    }
     const paired = body?.paired === true;
     if (!hasKeys(body, 'device_id', 'authority', 'grant_hash', ...(paired ? ['paired'] : []))) throw new HttpError(400, 'invalid_body');
     validateLeaseFields(body.device_id, body.authority, body.grant_hash);
-    return sendJson(res, 200, await this.#openLease(identity, body.device_id, body.authority, body.grant_hash, paired, url.searchParams.get('route_proof') === '1'));
+    return sendJson(res, 200, await this.#openLease(identity, body.device_id, body.authority, body.grant_hash, paired, url.searchParams.get('route_proof') === '1', url.searchParams.get('renew') === '1'));
   }
 
   // Internal only: the portal authenticates the subject and owns the ephemeral
@@ -352,7 +363,7 @@ export class WebRelay {
     return this.sockets.size + this.#portalViewers.size >= MAX_SOCKETS;
   }
 
-  #openLease(viewer, deviceId, authority, grantHash, paired = false, requestProof = false) {
+  #openLease(viewer, deviceId, authority, grantHash, paired = false, requestProof = false, requestRenewal = false) {
     if ((!viewer.portal && deviceId === viewer.device_id) || this.db.findGoogleSubject(deviceId) !== viewer.subject_hash) {
       throw new HttpError(404, 'device_not_found');
     }
@@ -396,13 +407,17 @@ export class WebRelay {
     });
     const viewerKeyInfo = paired && this.db.deviceKey(viewer.device_id);
     const targetKey = paired && this.db.deviceKey(deviceId);
+    lease.renewable = Boolean(requestRenewal && paired && host.conn.leaseRenewal && viewerKeyInfo && targetKey);
+    if (lease.renewable) lease.viewerFingerprint = viewerKeyInfo.fingerprint;
     if (paired && !host.conn.send({ type: 'paired_lease', ...(proof && { route_challenge: true }), lease_id: lease.id, viewer_id: viewer.device_id,
+      ...(lease.renewable && { renewable: true }),
       ...(viewerKeyInfo && targetKey && { viewer_fingerprint: viewerKeyInfo.fingerprint }),
       authority, grant_hash: grantHash, expires_at: lease.expiresAt })) {
       this.#closeLease(lease, 'host_closed');
       throw new HttpError(503, 'host_closed');
     }
     const reply = { ...(paired && { paired: true }), lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt, ...(host.conn.mux && { mux: true }) };
+    if (lease.renewable) reply.renewable = true;
     if (viewerKeyInfo && targetKey) {
       reply.account_fingerprint = targetKey.fingerprint;
       if (host.conn.stcp && this.stcp) reply.stcp = this.stcp.visitor(viewer.device_id, deviceId);
@@ -413,6 +428,45 @@ export class WebRelay {
       if (value) reply.endpoint_proof = value;
       return reply;
     });
+  }
+
+  async #renew(lease, previous) {
+    const authorized = () => this.#liveLease(lease) &&
+      [lease.viewer, lease.host.identity].every(device => this.db.findGoogleSubject(device.device_id) === lease.viewer.subject_hash) &&
+      this.db.deviceKey(lease.viewer.device_id)?.fingerprint === lease.viewerFingerprint &&
+      this.db.deviceKey(lease.host.identity.device_id)?.fingerprint === lease.host.fingerprint;
+    if (!authorized()) throw new HttpError(403, 'device_not_paired');
+    // An HTTP response can be lost after both peers have committed the extension.
+    if (previous === lease.previousExpiry) return lease.expiresAt;
+    if (previous !== lease.expiresAt) throw new HttpError(409, 'lease_changed');
+    if (lease.renewal) return lease.renewal.promise;
+    const now = this.db.now();
+    if (lease.expiresAt - now > this.leaseTtlMs / 2) throw new HttpError(429, 'renew_too_early');
+    const expires = now + this.leaseTtlMs;
+    const deadline = performance.now() + this.leaseTtlMs;
+    const { promise, resolve } = Promise.withResolvers();
+    const timeout = after(5000, () => finish(false, 'renew_timeout'));
+    const finish = (accepted, error = 'lease_renewal_denied') => {
+      clearTimeout(timeout);
+      lease.renewal = null;
+      if (accepted && authorized()) {
+        clearTimeout(lease.timer);
+        lease.previousExpiry = previous;
+        lease.expiresAt = expires;
+        lease.deadline = deadline;
+        lease.timer = after(Math.max(0, deadline - performance.now()), () => this.#closeLease(lease, 'lease_expired'));
+        this.#log('lease.renew', lease.host, lease);
+        resolve(null);
+      } else resolve(error);
+    };
+    // Concurrent callers share one host decision. Only its control connection can ACK.
+    const result = promise.then(error => {
+      if (error) throw new HttpError(error === 'renew_timeout' ? 503 : 409, error);
+      return expires;
+    });
+    lease.renewal = { expires, finish, promise: result };
+    if (!lease.host.conn.send({ type: 'paired_renew', lease_id: lease.id, expires_at: expires })) finish(false);
+    return result;
   }
 
   handleUpgrade(req, socket, head) {
@@ -455,6 +509,12 @@ export class WebRelay {
   #message(conn, message) {
     if (conn.role !== 'auth') {
       if (conn.role === 'host') {
+        if (conn.leaseRenewal && message?.type === 'paired_renew_ack' && hasKeys(message, 'type', 'lease_id', 'expires_at', 'accepted') &&
+            validId(message.lease_id) && Number.isSafeInteger(message.expires_at) && typeof message.accepted === 'boolean') {
+          const lease = this.leases.get(message.lease_id);
+          if (lease?.host === conn.host && lease.renewal?.expires === message.expires_at) lease.renewal.finish(message.accepted);
+          return;
+        }
         if (!conn.routeProofs || message?.type !== 'endpoint_proof' ||
             !hasKeys(message, 'type', 'lease_id', 'proof') || !validId(message.lease_id)) return conn.close(1008, 'invalid_message');
         const lease = this.leases.get(message.lease_id);
@@ -476,10 +536,11 @@ export class WebRelay {
     const paired = mode === 'host' && mux && message.paired === true;
     conn.accountEvents = paired && message.account_events === true;
     conn.stcp = paired && message.stcp === true;
+    conn.leaseRenewal = paired && message.lease_renewal === true;
     const routeProofs = paired && message.route_proofs === true;
     if (typeof mode !== 'string' || !Object.hasOwn(fields, mode) || !hasKeys(message, 'type', 'token', fields[mode],
       ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []), ...(paired ? ['paired'] : []), ...(routeProofs ? ['route_proofs'] : []), ...(conn.stcp ? ['stcp'] : []),
-      ...(conn.accountEvents ? ['account_events'] : []))) {
+      ...(conn.accountEvents ? ['account_events'] : []), ...(conn.leaseRenewal ? ['lease_renewal'] : []))) {
       return conn.close(1008, 'invalid_auth');
     }
     conn.mux = mux;
@@ -667,6 +728,7 @@ export class WebRelay {
   #closeLease(lease, reason) {
     if (lease.closed) return;
     lease.closed = true;
+    lease.renewal?.finish(false);
     lease.finishProof?.(null);
     this.#log('lease.close', lease.host, lease, reason);
     if (lease.host.conn.paired && !lease.viewer.portal && !lease.host.conn.closed) {

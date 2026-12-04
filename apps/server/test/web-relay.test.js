@@ -49,6 +49,36 @@ function ws(hub, options = {}) {
   return openWebSocket(hub.url, { requestTarget: PATH, ...options });
 }
 
+test('paired renewal is owned, host-confirmed, retryable and bounded by the current deadline', async t => {
+  let now = NOW;
+  const h = await fixture(t, { now: () => now, relay: { leaseTtlMs: 60_000 } });
+  h.web.enrollKey(h.target.device_id, FINGERPRINT);
+  h.web.enrollKey(h.owner.device_id, NEXT_FINGERPRINT);
+  const host = await ws(h);
+  send(host, { type: 'host', token: h.target.token, fingerprint: FINGERPRINT, mux: true, paired: true, lease_renewal: true });
+  assert.equal((await host.nextJson()).type, 'ready');
+  const opened = await call(h.url, PATH + '/open?renew=1', { method: 'POST', token: h.owner.token,
+    body: { paired: true, device_id: h.target.device_id, authority: AUTHORITY, grant_hash: GRANT_HASH } });
+  assert.equal(opened.json.renewable, true);
+  assert.equal((await host.nextJson()).renewable, true);
+  const { lease_id, expires_at } = opened.json;
+  const renew = (viewer, previous = expires_at) => call(h.url, PATH + '/renew', {
+    method: 'POST', token: viewer.token, body: { lease_id, expires_at: previous },
+  });
+  assert.equal((await renew(h.owner)).status, 429);
+  now += 40_000;
+  for (const other of [h.sibling, h.outsider]) assert.equal((await renew(other)).status, 404);
+  const pending = renew(h.owner);
+  const proposal = await host.nextJson();
+  assert.deepEqual(proposal, { type: 'paired_renew', lease_id, expires_at: now + 60_000 });
+  send(host, { ...proposal, type: 'paired_renew_ack', accepted: true });
+  assert.equal((await pending).json.expires_at, proposal.expires_at);
+  assert.equal((await renew(h.owner)).json.expires_at, proposal.expires_at, 'lost HTTP response is idempotent');
+  now = proposal.expires_at;
+  assert.equal((await renew(h.owner, proposal.expires_at)).status, 404);
+  assert.equal((await host.nextJson()).type, 'paired_close');
+});
+
 function send(conn, message) {
   conn.sendText(JSON.stringify(message));
 }

@@ -66,6 +66,8 @@ With session sync enabled, the plugin coalesces filesystem changes and periodica
 
 Install the deployment plugin on both Macs, sign in with the same Google account and click **打开 Web** beside the online device. Plugins automatically pin device certificates and prefer private FRP (STCP) when enabled, with encrypted Hub fallback. The device list marks new enrollments and supports immediate device revocation. [Setup and diagnostics](docs/WEB-ACCESS.md)
 
+When both Macs and the Hub support renewal, an active paired Web view renews its authorization before expiry and keeps its original tab and WebSocket. Closing the tab releases its connection after the idle grace period. Revoking a device ends its authorization immediately.
+
 Each remote computer has a VPN menu on the viewing Mac. Selecting a local profile prefers its private encrypted LAN endpoint, with FRP and Hub as fallbacks. The peers negotiate a one-use port when you open a device. See [private VPN access](docs/WEB-ACCESS.md#private-vpn-lan-access).
 
 The Cross-device panel in a remote Web tab shows the route carrying that session. Use the viewing Mac to manage pairing, VPN selection and device revocation.

@@ -101,13 +101,13 @@ function openRelay(hub, frame, expected, { signal, onReady, onFrame, onClose }) 
   })
 }
 
-export async function registerRelayHost(hub, token, fingerprint, { portalAccess, paired, stcp, accountEvents, ...callbacks }) {
+export async function registerRelayHost(hub, token, fingerprint, { portalAccess, paired, stcp, accountEvents, leaseRenewal, ...callbacks }) {
   const frame = { type: 'host', token, fingerprint }
   // An explicit false would break legacy Hubs' exact normal-mode frame shape.
   if (portalAccess === true) frame.portal_access = true
   if (paired) {
     const registration = { ...frame, mux: true, paired: true }
-    try { return await openRelay(hub, { ...registration, route_proofs: true, ...(stcp && { stcp: true }), ...(accountEvents && { account_events: true }) }, 'ready', callbacks) }
+    try { return await openRelay(hub, { ...registration, route_proofs: true, ...(stcp && { stcp: true }), ...(accountEvents && { account_events: true }), ...(leaseRenewal && { lease_renewal: true }) }, 'ready', callbacks) }
     catch (error) {
       if (error.message !== 'invalid_auth') throw error
       return openRelay(hub, registration, 'ready', callbacks)

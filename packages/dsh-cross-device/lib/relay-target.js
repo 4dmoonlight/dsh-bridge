@@ -289,6 +289,16 @@ export function createRelayTarget(ctx) {
     return lease.session
   }
 
+  function trackActivity(lease, response) {
+    if (!lease.renewable) return
+    lease.lastUse = Date.now()
+    lease.inFlight++
+    response.once('close', () => {
+      lease.inFlight--
+      lease.lastUse = Date.now()
+    })
+  }
+
   function enter(req, res, lease) {
     if (req.method === 'GET' && !req.headers['transfer-encoding'] && !Number(req.headers['content-length'] ?? 0)) {
       res.writeHead(200, {
@@ -340,7 +350,8 @@ export function createRelayTarget(ctx) {
         lease.session = { origin, nativeCookie, name, secret }
         const lifetime = Math.ceil((lease.expiresAt - Date.now()) / 1000)
         res.writeHead(204, { 'cache-control': 'no-store',
-          'set-cookie': name + '=' + secret.toString('base64url') + '; HttpOnly; SameSite=Strict; Path=/; Max-Age=' + lifetime,
+          'set-cookie': name + '=' + secret.toString('base64url') + '; HttpOnly; SameSite=Strict; Path=/' +
+            (lease.renewable ? '' : '; Max-Age=' + lifetime),
         }).end()
       } catch {
         denyHttp(res, 502)
@@ -368,6 +379,7 @@ export function createRelayTarget(ctx) {
     try {
       const session = activeSession(lease)
       if (!session) return denyHttp(res, 502)
+      trackActivity(lease, res)
       if (target === VIEW_CONTEXT) {
         if (req.method !== 'GET') return denyHttp(res, 405)
         const body = JSON.stringify({ view: 'remote', route })
@@ -387,6 +399,7 @@ export function createRelayTarget(ctx) {
     try {
       const session = activeSession(lease)
       if (!session) return denyUpgrade(socket, 502)
+      trackActivity(lease, socket)
       proxyUpgrade(req, socket, head, session)
     } catch { denyUpgrade(socket, 502) }
   })
@@ -396,6 +409,22 @@ export function createRelayTarget(ctx) {
   server.on('clientError', (_error, socket) => socket.destroy())
 
   return {
+    closeLease(id) {
+      const lease = leases.get(id)
+      if (lease) forget(lease)
+    },
+    renew(id, expiresAt) {
+      const lease = leases.get(id)
+      const now = Date.now()
+      if (!lease?.renewable || !lease.session || lease.expiresAt <= now ||
+          !Number.isSafeInteger(expiresAt) || expiresAt <= lease.expiresAt || expiresAt > now + MAX_LEASE_MS ||
+          (!lease.inFlight && now - lease.lastUse > 60_000)) return false
+      clearTimeout(lease.timer)
+      lease.expiresAt = expiresAt
+      lease.timer = setTimeout(() => forget(lease), expiresAt - now)
+      lease.timer.unref()
+      return true
+    },
     accept(info, socket, route) {
       const now = Date.now()
       const id = info?.lease_id
@@ -415,7 +444,8 @@ export function createRelayTarget(ctx) {
         return false
       }
       if (!lease) {
-        lease = { id, authority, viewerOrigin: 'http://' + authority, expiresAt, hash, session: null, sockets: new Set() }
+        lease = { id, authority, viewerOrigin: 'http://' + authority, expiresAt, hash, session: null, sockets: new Set(),
+          renewable: info.renewable === true, lastUse: 0, inFlight: 0 }
         lease.timer = setTimeout(() => forget(lease), expiresAt - now)
         lease.timer.unref()
         leases.set(id, lease)

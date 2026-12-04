@@ -267,8 +267,9 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       throw failure('invalid_device_id')
     }
     return relay.open(relayIdentity(identity), body.device_id,
-      data => forDevice(identity, 'POST', '/relay/open?route_proof=1', data),
-      data => forDevice(identity, 'POST', '/relay/close', data))
+      data => forDevice(identity, 'POST', '/relay/open?route_proof=1&renew=1', data),
+      data => forDevice(identity, 'POST', '/relay/close', data),
+      data => forDevice(identity, 'POST', '/relay/renew', data))
   }
 
   function register(path, method, handler, mutation = false) {

@@ -15,6 +15,7 @@ import { runInNewContext } from 'node:vm';
 import { createHubApp } from '../apps/server/src/app.js';
 import { openDatabase } from '../apps/server/src/db.js';
 import { call, INSTANCE_TOKEN } from '../apps/server/test/helpers.js';
+import { TestWebSocket } from '../apps/server/test/ws-client.js';
 
 const exec = promisify(execFile);
 const dsh = process.env.DSH_BIN || 'dsh';
@@ -31,6 +32,8 @@ const frpMode = managedFrp || process.argv.includes('--frp');
 const stcpMode = process.argv.includes('--stcp');
 const coldFrpc = stcpMode && process.argv.includes('--cold-frpc');
 const stcpFailover = stcpMode && process.argv.includes('--failover');
+const renewalTest = process.argv.includes('--renew');
+const testLeaseMs = 6000;
 let hub, privateFrps;
 
 async function freePort() {
@@ -144,6 +147,7 @@ async function startGoogleHub() {
   const db = openDatabase({ dataDir });
   const fixtureTarget = portalMode ? db.web.signInGoogle({ deviceId: null, subject: 'bridge-test-user', deviceName: 'target' }) : null;
   const app = await createHubApp({
+    ...(renewalTest && { relay: { leaseTtlMs: testLeaseMs } }),
     dataDir, db, stcp: stcpMode ? await startPrivateFrp() : undefined, portal: portalMode ? { origin: portalOrigin, dataDomain: 'views.example.test', dataPort: portalDataPort } : undefined,
     instanceToken: INSTANCE_TOKEN, logger: { info(line) { if (typeof line === 'string' && line.startsWith('{')) logs.push(JSON.parse(line)); }, error() {} },
     google: {
@@ -262,7 +266,11 @@ function openMux(device, cookie) {
       connection: 'Upgrade', upgrade: 'websocket',
       'sec-websocket-version': '13', 'sec-websocket-key': randomBytes(16).toString('base64'),
     } });
-    req.once('upgrade', (res, socket) => { socket.on('error', () => {}); socket.resume(); resolve({ status: res.statusCode, socket }); });
+    req.once('upgrade', (res, socket, head) => {
+      socket.setTimeout(0);
+      const client = new TestWebSocket(socket, head);
+      resolve({ status: res.statusCode, socket: client.socket });
+    });
     req.once('response', res => { res.resume(); resolve({ status: res.statusCode }); });
     req.setTimeout(10_000, () => req.destroy(new Error('DSH WebSocket handshake timed out')));
     req.once('error', reject);
@@ -564,6 +572,7 @@ try {
           const result = await http(view, route, { method: init.method, body: JSON.parse(init.body),
             headers: { origin: view.origin, 'sec-fetch-site': 'same-origin' } });
           assert.equal(result.status, 204, 'one-click handoff must authenticate');
+          if (renewalTest) assert.doesNotMatch(result.headers['set-cookie'][0], /(?:Max-Age|Expires)=/i);
           browserCookie = result.headers['set-cookie'][0].split(';', 1)[0];
           return { ok: true };
         } catch (error) { reject(error); throw error; }
@@ -607,6 +616,21 @@ try {
   assert.equal(active.status, 101, 'expected the original DSH WebSocket over relay');
   assert.ok(active.socket);
   const closedStream = once(active.socket, 'close');
+  if (renewalTest) {
+    const unused = new URL(ok(await api(a, aCookie, '/open', target)).entry_url);
+    const unusedView = { origin: unused.origin, authority: unused.host, port: Number(unused.port) };
+    const unusedClaim = await http(unusedView, unused.pathname, { method: 'POST', body: { grant: unused.hash.slice(1) },
+      headers: { origin: unused.origin, connection: 'close' } });
+    assert.equal(unusedClaim.status, 204);
+    await new Promise(resolve => setTimeout(resolve, testLeaseMs * 2 + 300));
+    const events = hub.logs.filter(row => row.connection_id === diagnostics.connection_id);
+    assert.equal(active.socket.destroyed, false, 'the original WebSocket survives two initial lease periods: ' +
+      events.map(row => [row.event, row.reason, row.elapsed_ms].filter(Boolean).join('/')).join(', '));
+    assert.equal((await http(view, '/', { cookie: browserCookie })).status, 200, 'same URL and session cookie still work');
+    assert.ok(hub.logs.filter(row => row.connection_id === diagnostics.connection_id && row.event === 'lease.renew').length >= 2);
+    assert.notEqual((await http(unusedView, '/', { cookie: unusedClaim.headers['set-cookie'][0].split(';', 1)[0] })
+      .catch(() => ({}))).status, 200, 'a closed view expires independently');
+  }
   bCookie = await login(b);
   ok(await api(b, bCookie, '/revoke', { device_id: viewer.device_id }));
   let closeTimer;
