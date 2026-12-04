@@ -49,7 +49,7 @@ cd dsh-bridge
 
 ## 在浏览器打开远端 DSH
 
-更新 Hub 和两台 Mac 的插件后，在「跨设备」使用同一 Google 账号登录，交换并导入双方配对卡，即可从另一台 Mac 打开原版 DSH Web。重启 DSH 后会自动恢复，解除配对即可撤销访问。两端以本机保存的证书指纹相互认证。已设置 FRP 时优先走 FRP，线路慢时并行准备加密 Hub。设备地址变更会在下次连接时自动验签更新。设备行显示耗时、回退原因和两端通用的日志编号。[配对与连接日志](docs/WEB-ACCESS.md#connection-diagnostics)。
+两台 Mac 安装本部署的插件，在「跨设备」登录同一 Google 账号后，点击在线设备的「打开 Web」。插件会自动验证设备证书；启用 STCP 的部署优先使用 FRP，线路不可用时回退到加密 Hub。设备列表会提示新加入的 Mac，点击「撤销设备」可断开它的连接。[部署与连接说明](docs/WEB-ACCESS.md)
 
 Hub 还可选配独立网页入口：手机或没有 DSH 插件的电脑也能通过 Google 账号选设备。目标机需另外开启服务器网页访问；该模式下服务器可以读取 DSH 网页内容。见 [浏览器入口说明](docs/WEB-ACCESS.md#browser-only-entry-optional)。
 

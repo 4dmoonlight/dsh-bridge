@@ -50,7 +50,7 @@ function identityOf(config) {
   return identity
 }
 
-export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody, guard, stateDirectory = join(homedir(), '.dsh', 'cross-device') }) {
+export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody, guard, defaultHub, notifyEnrollment, stateDirectory = join(homedir(), '.dsh', 'cross-device') }) {
   let stopped = false
   let mutable = false
   let heartbeat = Promise.resolve()
@@ -59,7 +59,25 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
   const log = connectionLog(stateDirectory)
   const readDevices = stateReader(log, 'presence')
   const pairing = {
-    log,
+    log, notifyEnrollment, forgetRevoked,
+    async enroll(owner, fingerprint) {
+      try { return await request(owner.hub, owner.token, 'POST', '/relay/enroll', { fingerprint }) }
+      catch (err) { if (err.status === 404) return null; throw err }
+    },
+    trust(owner, id, fingerprint) {
+      const current = requireGoogleIdentity()
+      if (current.device_id !== owner.deviceId || current.token !== owner.token || current.hub_url !== owner.hub ||
+          !DEVICE_ID.test(id) || current.blocked_peers?.includes(id)) throw failure('device_not_paired', 403)
+      const existing = pairing.peer(id)
+      if (!/^[a-f0-9]{64}$/.test(fingerprint) || existing && existing.fingerprint !== fingerprint) throw failure('peer_key_changed', 409)
+      if (existing) return existing
+      const peers = current.paired_peers || []
+      if (peers.length >= 128) throw failure('pair_limit', 409)
+      const peer = { device_id: id, fingerprint, endpoint: '' }
+      saveIdentity({ ...current, paired_peers: [...peers, peer] })
+      log('pair.enrolled')
+      return peer
+    },
     updateEndpoint(owner, peer, endpoint, revision) {
       const current = requireGoogleIdentity()
       const known = current.paired_peers?.find(p => p.device_id === peer.device_id)
@@ -84,6 +102,13 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
     },
   }
   const relay = createRelayController(ctx, pairing)
+
+  function forgetRevoked(owner) {
+    if (stopped || identityOf(getConfig())?.token !== owner.token) return
+    relay.signOut()
+    saveIdentity(null)
+    log('device.signed_out')
+  }
 
   function relayIdentity(identity) {
     return { hub: hubRoot(identity.hub_url), token: identity.token, deviceId: identity.device_id }
@@ -138,7 +163,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
 
   const google = createGoogleWebLogin({
     normalizeHub: hubRoot,
-    savedHub: () => getConfig().hub_url,
+    savedHub: () => getConfig().hub_url || defaultHub,
     currentIdentity: () => identityOf(getConfig()),
     deviceName, request,
     accept(hub, reply, existing) {
@@ -155,7 +180,7 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
   async function status() {
     const config = getConfig()
     const identity = identityOf(config)
-    const syncHub = hubRoot(config.hub_url)
+    const syncHub = hubRoot(config.hub_url || defaultHub)
     const result = {
       joined: Boolean(identity),
       login_provider: identity?.login_provider === 'google' ? 'google' : null,
@@ -178,6 +203,10 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
         cursor => forDevice(identity, 'GET', '/relay/devices?since=' + encodeURIComponent(cursor)))
       if (!Array.isArray(data?.devices)) throw failure('invalid_hub_response', 502)
     } catch (err) {
+      if (err.status === 401 && err.message === 'unauthorized' && identityOf(getConfig())?.token === identity.token) {
+        forgetRevoked(identity)
+        return { ...result, joined: false, login_provider: null, ...localControl() }
+      }
       // Keep local sharing controls available even when the Hub is unreachable.
       // Do not return stale peers or fall back to the unscoped sync sidebar.
       return { ...result, ...localControl(), web_error: err?.status === 404 ? 'relay_not_ready' : errorCode(err) }
@@ -187,7 +216,10 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       typeof d.device_name === 'string' && (d.status === 'online' || d.status === 'offline'),
     ).map(d => ({
       device_id: d.device_id, device_name: d.device_name, status: d.status,
-      web_enabled: d.web_enabled === true, paired: Boolean(pairing.peer(d.device_id)), route: relay.route(d.device_id), diagnostics: relay.diagnostics(d.device_id),
+      web_enabled: d.web_enabled === true,
+      account_device: Boolean(d.fingerprint), enrolled_at: d.enrolled_at,
+      paired: !identity.blocked_peers?.includes(d.device_id) && (pairing.peer(d.device_id)
+        ? !d.fingerprint || pairing.peer(d.device_id).fingerprint === d.fingerprint : /^[a-f0-9]{64}$/.test(d.fingerprint)), route: relay.route(d.device_id), diagnostics: relay.diagnostics(d.device_id),
     }))
     return { ...result, ...localControl(data.control_ready === true) }
   }
@@ -293,9 +325,24 @@ export function registerWebAccess({ ctx, getConfig, saveIdentity, json, readBody
       const latest = current.paired_peers?.find(p => p.device_id === id)
       peers.push(latest?.endpoint_revision !== undefined ? latest : next)
     }
-    saveIdentity({ ...current, paired_peers: peers })
+    const blocked = (current.blocked_peers || []).filter(peer => peer !== id)
+    if (!next && !blocked.includes(id)) blocked.push(id)
+    saveIdentity({ ...current, paired_peers: peers, blocked_peers: blocked })
     log(next ? 'pair.saved' : 'pair.removed')
     relay.reset()
+    return { ok: true }
+  }, true)
+  register('/revoke', 'POST', async (body, req) => {
+    requireLocalControl(req)
+    const identity = requireGoogleIdentity()
+    if (!DEVICE_ID.test(body.device_id) || body.device_id === identity.device_id) throw failure('invalid_device_id')
+    await forDevice(identity, 'POST', '/relay/revoke', { device_id: body.device_id })
+    const current = requireGoogleIdentity()
+    if (current.token === identity.token) {
+      saveIdentity({ ...current, paired_peers: (current.paired_peers || []).filter(p => p.device_id !== body.device_id) })
+      relay.closeViews(body.device_id)
+    }
+    log('device.revoked')
     return { ok: true }
   }, true)
   register('/status', 'GET', status)

@@ -27,7 +27,10 @@ const temp = await mkdtemp(join(tmpdir(), 'bridge-web-e2e-'));
 const children = [];
 const managedFrp = process.argv.includes('--managed-frp');
 const frpMode = managedFrp || process.argv.includes('--frp');
-let hub;
+const stcpMode = process.argv.includes('--stcp');
+const coldFrpc = stcpMode && process.argv.includes('--cold-frpc');
+const stcpFailover = stcpMode && process.argv.includes('--failover');
+let hub, privateFrps;
 
 async function freePort() {
   const server = createServer();
@@ -68,6 +71,22 @@ async function startFrp(localPort) {
   if (!managedFrp) await launch(process.env.FRPC_BIN || 'frpc', 'frpc', 'serverAddr = "127.0.0.1"\nserverPort = ' + controlPort +
     '\nloginFailExit = false\n[[proxies]]\nname = "fixture"\ntype = "tcp"\nlocalIP = "127.0.0.1"\nlocalPort = ' + localPort + '\nremotePort = ' + remotePort);
   return { endpoint: '127.0.0.1:' + remotePort, frps, remotePort };
+}
+
+async function startPrivateFrp() {
+  const port = await freePort();
+  const hookPort = await freePort();
+  const cert = join(temp, 'stcp.crt'), key = join(temp, 'stcp.key');
+  await exec('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert]);
+  const file = join(temp, 'stcp.json');
+  await writeFile(file, JSON.stringify({ bindAddr: '127.0.0.1', bindPort: port, proxyBindAddr: '127.0.0.1',
+    transport: { tls: { force: true, certFile: cert, keyFile: key } },
+    httpPlugins: [{ name: 'devices', addr: '127.0.0.1:' + hookPort, path: '/frp', ops: ['Login', 'NewProxy'] }] }));
+  privateFrps = spawn(process.env.FRPS_BIN || 'frps', ['-c', file], { stdio: 'ignore' });
+  children.push(privateFrps);
+  await once(privateFrps, 'spawn');
+  return { host: '127.0.0.1', port, ca: await readFile(cert, 'utf8'), hookPort };
 }
 
 async function waitForFrp(remotePort) {
@@ -124,7 +143,7 @@ async function startGoogleHub() {
   const db = openDatabase({ dataDir });
   const fixtureTarget = portalMode ? db.web.signInGoogle({ deviceId: null, subject: 'bridge-test-user', deviceName: 'target' }) : null;
   const app = await createHubApp({
-    dataDir, db, portal: portalMode ? { origin: portalOrigin, dataDomain: 'views.example.test', dataPort: portalDataPort } : undefined,
+    dataDir, db, stcp: stcpMode ? await startPrivateFrp() : undefined, portal: portalMode ? { origin: portalOrigin, dataDomain: 'views.example.test', dataPort: portalDataPort } : undefined,
     instanceToken: INSTANCE_TOKEN, logger: { info(line) { if (typeof line === 'string' && line.startsWith('{')) logs.push(JSON.parse(line)); }, error() {} },
     google: {
       clientId, clientSecret, redirectUri, allowedEmails: [email], fetch: fakeGoogle,
@@ -142,20 +161,21 @@ async function startDsh(name, fixtureWeb) {
   const home = join(temp, name);
   await mkdir(home);
   const dshHome = join(home, '.dsh');
-  const env = { PATH: process.env.PATH, HOME: home, DSH_HOME: dshHome, TMPDIR: home };
+  const env = { PATH: process.env.PATH, HOME: home, DSH_HOME: dshHome, TMPDIR: home, DSH_BRIDGE_DESKTOP_NOTIFICATIONS: '0' };
   const frpLocalPort = await freePort();
   env.DSH_BRIDGE_FRP_LOCAL_PORT = String(frpLocalPort);
-  if (managedFrp && process.env.FRPC_BIN) env.DSH_BRIDGE_FRPC_BIN = process.env.FRPC_BIN;
+  if (!coldFrpc && (stcpMode || managedFrp) && process.env.FRPC_BIN) env.DSH_BRIDGE_FRPC_BIN = process.env.FRPC_BIN;
   const profile = join(dshHome, 'profiles', 'web');
   await exec(dsh, ['web', '--dump-default-config'], { env, cwd: home, timeout: 20_000 });
   await cp(pluginDir, join(profile, 'node_modules', 'dsh-cross-device'), { recursive: true });
+  await writeFile(join(profile, 'node_modules/dsh-cross-device/lib/deployment.json'), JSON.stringify({ hub_url: hub.url }));
   const overlay = join(home, 'bridge-test.patch.yml');
   await writeFile(overlay, '- insert:\n    - id: dsh-cross-device\n      name: dsh-cross-device\n');
   const dir = join(dshHome, 'cross-device');
   await mkdir(dir, { mode: 0o700 });
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
-    device_name: name, device_id: 'sync-' + name, enabled: false, hub_url: hub.url,
+    device_name: name, device_id: 'sync-' + name, enabled: false, hub_url: '',
     ...(fixtureWeb ? { web: { ...fixtureWeb, hub_url: hub.url, login_provider: 'google' } } : {}),
   }), { mode: 0o600 });
 
@@ -262,7 +282,7 @@ function ok(reply) {
 }
 
 async function googleLogin(device, nativeCookie) {
-  const started = await api(device, nativeCookie, '/google/start', { hub_url: hub.url });
+  const started = await api(device, nativeCookie, '/google/start', {});
   const answer = ok(started);
   assert.deepEqual(Object.keys(answer), ['authorization_url']);
   const state = new URL(answer.authorization_url).searchParams;
@@ -493,15 +513,21 @@ try {
   assert.equal(peer.device_name, 'target');
   assert.equal(ok(await api(b, bCookie, '/status')).remote_control_enabled, true);
   const target = { device_id: peer.device_id };
-  assert.equal((await api(a, aCookie, '/open', target)).status, 403, 'Google login alone cannot open a peer');
+  assert.equal(peer.paired, true, 'same Google account is connectable before exchanging cards');
+  if (coldFrpc) {
+    assert.equal(process.platform, 'darwin');
+    ok(await api(a, aCookie, '/open', target));
+    const binaries = ['viewer', 'target'].map(name => join(temp, name, '.dsh/frpc/0.72.0', 'darwin-' + process.arch, 'frpc'));
+    const deadline = Date.now() + 100000;
+    while (!(await Promise.all(binaries.map(file => stat(file).then(s => s.isFile(), () => false)))).every(Boolean)) {
+      assert.ok(Date.now() < deadline, 'automatic frpc installation must complete');
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+  }
   const frp = frpMode && await startFrp(b.frpLocalPort);
-  const cardA = ok(await api(a, aCookie, '/pair/card', {})).card;
-  const cardB = ok(await api(b, bCookie, '/pair/card', {})).card;
   const viewer = ok(await api(b, bCookie, '/status')).devices.find(device => device.device_name === 'viewer');
-  ok(await api(a, aCookie, '/pair/peer', { ...target, card: cardB }));
-  ok(await api(b, bCookie, '/pair/peer', { device_id: viewer.device_id, card: cardA }));
   await waitForPeer(b, bCookie, value => value.control_ready === true);
-  // Change the address after importing cards. Only a fresh, pinned signature can enable FRP.
+  // Exercise the legacy TCP override without exchanging a card.
   if (frp) ok(await api(b, bCookie, '/pair/frp', { endpoint: frp.endpoint }));
   // Reuse the paired profile and open it remotely before anyone visits the target UI.
   b = await b.restart();
@@ -517,7 +543,7 @@ try {
   const view = { origin: entry.origin, authority: entry.host, port: Number(entry.port) };
   assert.equal((await http(view, '/')).status, 401, 'unclaimed view is not authenticated');
   const page = await http(view, entry.pathname, { headers: { 'sec-fetch-site': 'cross-site' } });
-  assert.equal(ok(await api(a, aCookie, '/status')).devices.find(d => d.device_id === target.device_id).route, frp ? 'frp' : 'hub');
+  assert.equal(ok(await api(a, aCookie, '/status')).devices.find(d => d.device_id === target.device_id).route, (stcpMode || frp) ? 'frp' : 'hub');
   assert.equal(page.status, 200, 'one-click handoff is served through the relay');
   const [_, handoffScript] = /<script>([^]*?)<\/script>/.exec(page.text);
   const body = { grant: entry.hash.slice(1) };
@@ -549,9 +575,10 @@ try {
   assert.equal(original.status, 200);
   assert.ok(/__DSH_BOOT__/.test(original.text), 'expected a native DSH boot payload');
   assert.ok(original.text.includes('dsh-cross-device/client.js'), 'expected the target Web plugin bundle');
-  if (managedFrp) {
-    const disconnected = once(frp.frps, 'exit');
-    frp.frps.kill('SIGTERM');
+  if (managedFrp || stcpFailover) {
+    const server = privateFrps || frp.frps;
+    const disconnected = once(server, 'exit');
+    server.kill('SIGTERM');
     await disconnected;
     // One new, idempotent read eventually succeeds over the surviving encrypted lease.
     let recovered = false;
@@ -576,19 +603,19 @@ try {
   assert.ok(active.socket);
   const closedStream = once(active.socket, 'close');
   bCookie = await login(b);
-  ok(await api(b, bCookie, '/pair/peer', { device_id: viewer.device_id, remove: true }));
+  ok(await api(b, bCookie, '/revoke', { device_id: viewer.device_id }));
   let closeTimer;
   try {
     await Promise.race([closedStream, new Promise((_, reject) => {
       closeTimer = setTimeout(() => { active.socket.destroy(); reject(new Error('revoked WS did not close')); }, 5000);
     })]);
   } finally { clearTimeout(closeTimer); }
-  await waitForPeer(b, bCookie, value => value.control_ready && value.devices[0]?.paired === false);
-  await waitForPeer(a, aCookie, value => value.devices[0]?.web_enabled === true);
+  await waitForPeer(b, bCookie, value => value.control_ready && value.devices.length === 0);
+  await waitForPeer(a, aCookie, value => value.joined === false);
   assert.notEqual((await api(a, aCookie, '/open', target)).status, 200, 'the target rejects a previously paired viewer');
   const staleView = await http(view, '/', { cookie: browserCookie }).catch(() => ({ status: 503 }));
   assert.notEqual(staleView.status, 200, 'old relay view cannot reconnect after revocation');
-  console.log('Paired Web E2E OK:', managedFrp ? 'managed FRP and same-view Hub failover' : frp ? 'FRP forwarding' : 'encrypted Hub forwarding', 'with automatic hosting after restart, native DSH and unpair revocation');
+  console.log('Paired Web E2E OK:', stcpMode ? 'automatic STCP' : managedFrp ? 'managed FRP and same-view Hub failover' : frp ? 'FRP forwarding' : 'encrypted Hub forwarding', 'with automatic hosting after restart, native DSH and account-wide revocation');
   }
 } finally {
   await Promise.all(children.map(async child => {

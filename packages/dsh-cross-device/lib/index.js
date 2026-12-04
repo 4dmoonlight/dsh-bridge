@@ -11,6 +11,7 @@
 import { mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir, hostname } from 'node:os'
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { scanAllSessions, listSessionFiles, parseSessionFile } from './scan.js'
 import { createHubClient } from './hub-client.js'
@@ -484,7 +485,16 @@ export function apply(ctx) {
     }),
   )
 
+  let nextEnrollmentNotice = 0
+  const deployment = readJson(new URL('./deployment.json', import.meta.url), {})
   disposers.push(registerWebAccess({
+    notifyEnrollment() {
+      if (process.platform !== 'darwin' || process.env.DSH_BRIDGE_DESKTOP_NOTIFICATIONS === '0' || Date.now() < nextEnrollmentNotice) return
+      nextEnrollmentNotice = Date.now() + 60000
+      execFile('/usr/bin/osascript', ['-e', 'display notification "新的 Mac 已加入你的 Google 账号设备列表。打开「跨设备」可查看或撤销。" with title "DSH 跨设备"'],
+        { timeout: 3000 }, () => {})
+    },
+    defaultHub: process.env.DSH_BRIDGE_HUB_URL || deployment?.hub_url,
     ctx,
     getConfig: () => config,
     saveIdentity(identity) {

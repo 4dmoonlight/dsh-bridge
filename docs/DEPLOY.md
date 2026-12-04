@@ -302,3 +302,22 @@ sudo userdel hub
   shows up in the process list); both are removed from git config afterwards.
 - The hub stores **plaintext** session snapshots; see [SECURITY.md](SECURITY.md).
   Disk encryption / restricted access on the VPS is your protection.
+
+## Google STCP
+
+On a release-managed Hub with Google login enabled, run the following once from the matching checkout. Choose a direct DNS record and a free TCP port allowed by the server and cloud firewall. Reserve that single port for STCP. If a legacy FRP service allocates TCP proxy ports, exclude the STCP listener from its allocation. For example:
+
+```sh
+sudo bash scripts/install-google-stcp.sh frp.example.com 6010
+```
+
+The installer restarts the Hub and installs a dedicated systemd frps companion using the release-pinned binary. Its TLS certificate covers the specified DNS name. The private authorization hook listens on loopback port 18791. Keep that hook local. The hook admits enrolled devices and restricts each device to its own STCP service. Inspect `systemctl status dsh-bridge-stcp` after activation. The Hub serves its public certificate over authenticated HTTPS. Rotate the two-year service certificate and key together and restart both services before expiry.
+
+Produce a plugin package for the deployment on the build machine. Use an output directory outside the public checkout. The generated package embeds the public HTTPS Hub origin. Distribute it through the deployment's trusted installation channel.
+
+```sh
+bash scripts/package-google-plugin.sh https://hub.example.com "$HOME/Downloads/dsh-plugin"
+dsh plugin --profile web add "$HOME/Downloads/dsh-plugin/dsh-cross-device-0.2.0.tgz"
+```
+
+On each Mac restart the active DSH profile and sign in. Existing installations use the already selected Hub. A generic source installation can obtain the same default from the process environment variable `DSH_BRIDGE_HUB_URL`. Without the optional STCP service, the same sign-in and one-click flow uses mutually authenticated encryption over the Hub.

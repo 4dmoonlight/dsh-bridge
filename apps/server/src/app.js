@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { Store } from './store.js';
+import { startStcpBroker } from './stcp.js';
 import { StateHistory } from './state-history.js';
 import { EventHub } from './events.js';
 import { HubHub } from './hub.js';
@@ -28,6 +29,7 @@ export const VERSION = '0.1.0';
  *   wsPingIntervalMs?: number,
  *   wsPongTimeoutMs?: number,
  *   google?: import('./google-oauth.js').GoogleOptions,
+ *   stcp?: {host: string, port: number, ca: string, hookPort: number},
  *   portal?: { origin: string, dataDomain: string, dataPort?: number | string },
  *   relay?: {leaseTtlMs?: number, authTimeoutMs?: number, joinTimeoutMs?: number, ackTimeoutMs?: number,
  *     pingIntervalMs?: number, pongTimeoutMs?: number},
@@ -51,7 +53,12 @@ export async function createHubApp(options) {
   const stateHistory = new StateHistory();
   const api = createApiV1({ db, ws, stateHistory, instanceToken: options.instanceToken, bodyLimit });
   const handleWeb = createWebApi({ stateHistory, db: db.web, instanceToken: options.instanceToken, bodyLimit });
-  const relay = new WebRelay({ stateHistory, logger, ...options.relay, db: db.web, bodyLimit });
+  let stcp;
+  if (options.stcp) {
+    try { stcp = await startStcpBroker(options.stcp, db.web); }
+    catch { logger.error?.('STCP authorization hook unavailable; using encrypted Hub relay'); }
+  }
+  const relay = new WebRelay({ stateHistory, stcp, logger, ...options.relay, db: db.web, bodyLimit });
   const portal = createWebPortal({ options: options.portal, relay });
   const handleGoogle = createGoogleOAuth({ google: options.google, db: db.web, bodyLimit, portal });
   if (portal && !handleGoogle.portalReady) throw Error('Web portal requires Google with a matching HTTPS callback');
@@ -388,7 +395,7 @@ export async function createHubApp(options) {
         portal?.close();
         relay.close();
         await Promise.all([
-          portalTls?.close(),
+          portalTls?.close(), stcp?.close(),
           new Promise((resolve) => server.close(() => resolve(undefined))),
         ]);
         db.close();

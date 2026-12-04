@@ -170,24 +170,26 @@ export async function selectCarrier({ prepare, admit, signal, prefer, standby, h
   }
 }
 
-export async function dialPaired({ peer, certificate, lease, relay, signal, onRoute, history = {}, log = () => {} }) {
+export async function dialPaired({ peer, certificate, lease, relay, stcp, signal, onRoute, history = {}, log = () => {} }) {
   const since = performance.now()
-  const cooling = peer.endpoint && history.retryAt > Date.now()
+  const hasFrp = Boolean(stcp || peer.endpoint)
+  const cooling = hasFrp && history.retryAt > Date.now()
   let reason = cooling ? 'cooldown' : undefined
   function recordFrpFailure(code) {
     reason = code
     history.failures = (history.failures || 0) + 1
     if (history.failures >= 2) history.retryAt = Date.now() + 30000
   }
-  const prefer = peer.endpoint && !cooling ? 'frp' : 'hub'
-  const standby = peer.endpoint ? (cooling ? 'frp' : 'hub') : null
-  const result = await selectCarrier({ prefer, standby, signal, headStart: cooling ? 1200 : 350,
+  const prefer = hasFrp && !cooling ? 'frp' : 'hub'
+  const standby = hasFrp ? (cooling ? 'frp' : 'hub') : null
+  const result = await selectCarrier({ prefer, standby, signal, headStart: cooling || stcp ? 1200 : 350,
     async prepare(route, pathSignal) {
       const fields = { route, leaseId: lease.lease_id }
       log('route.start', fields)
       let raw, timer
       try {
-        if (route === 'frp') {
+        if (route === 'frp' && stcp) raw = await stcp(pathSignal)
+        else if (route === 'frp') {
           const address = new URL('tcp://' + peer.endpoint)
           raw = connect({ host: address.hostname.replace(/^\[|\]$/g, ''), port: Number(address.port), signal: pathSignal })
           raw.on('error', () => {})
@@ -215,7 +217,7 @@ export async function dialPaired({ peer, certificate, lease, relay, signal, onRo
     history.failures = 0
     history.retryAt = 0
     reason = undefined
-  } else if (peer.endpoint && !reason) {
+  } else if (hasFrp && !reason) {
     recordFrpFailure('frp_slow')
   }
   const elapsed = Math.round(performance.now() - since)

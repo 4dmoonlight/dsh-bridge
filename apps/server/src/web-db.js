@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS web_google_bindings (
   device_id TEXT NOT NULL PRIMARY KEY REFERENCES web_devices(device_id) ON DELETE CASCADE,
   subject_hash TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS web_device_keys (
+  device_id TEXT NOT NULL PRIMARY KEY REFERENCES web_devices(device_id) ON DELETE CASCADE,
+  fingerprint TEXT NOT NULL, enrolled_at INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_web_google_subject ON web_google_bindings(subject_hash, device_id);
 `;
 
@@ -52,8 +56,8 @@ export class WebDb {
         LEFT JOIN web_google_bindings USING (device_id) WHERE token_hash = ?
       `),
       listGoogleDevices: database.prepare(`
-        SELECT device_id, device_name, last_seen_at
-        FROM web_google_bindings JOIN web_devices USING (device_id)
+        SELECT device_id, device_name, last_seen_at, fingerprint, enrolled_at
+        FROM web_google_bindings JOIN web_devices USING (device_id) LEFT JOIN web_device_keys USING (device_id)
         WHERE subject_hash = ? AND device_id <> ?
         ORDER BY device_name, device_id
       `),
@@ -65,6 +69,9 @@ export class WebDb {
         WHERE subject_hash = :subjectHash AND device_id <> :deviceId
         ON CONFLICT(first_device_id, second_device_id) DO NOTHING
       `),
+      enrollKey: database.prepare('INSERT INTO web_device_keys VALUES (?, ?, ?) ON CONFLICT(device_id) DO NOTHING'),
+      key: database.prepare('SELECT fingerprint, enrolled_at FROM web_device_keys WHERE device_id = ?'),
+      revoke: database.prepare('DELETE FROM web_devices WHERE device_id = ? AND device_id IN (SELECT device_id FROM web_google_bindings WHERE subject_hash = ?)'),
       renameDevice: database.prepare('UPDATE web_devices SET device_name = ? WHERE device_id = ?'),
       publishPresence: database.prepare(
         'UPDATE web_devices SET device_name = ?, last_seen_at = ?, web_url = ? WHERE device_id = ?',
@@ -144,14 +151,25 @@ export class WebDb {
     return this.statements.findGoogleBinding.get(deviceId)?.subject_hash ?? null;
   }
 
-  listGoogleDevices(subjectHash, excludingDeviceId) {
+  listGoogleDevices(subjectHash, excludingDeviceId, includeKeys = false) {
     const now = this.now();
     return this.statements.listGoogleDevices.all(subjectHash, excludingDeviceId).map((row) => ({
       device_id: row.device_id,
       device_name: row.device_name,
       status: statusAt(row.last_seen_at, now),
+      ...(includeKeys && row.fingerprint && { fingerprint: row.fingerprint, enrolled_at: row.enrolled_at }),
     }));
   }
+
+  enrollKey(id, fingerprint) {
+    const inserted = this.statements.enrollKey.run(id, fingerprint, this.now()).changes;
+    if (this.deviceKey(id)?.fingerprint !== fingerprint) throw new HttpError(409, 'peer_key_changed');
+    return Boolean(inserted);
+  }
+
+  deviceKey(id) { return this.statements.key.get(id); }
+
+  revokeDevice(subject, id) { return Boolean(this.statements.revoke.run(id, subject).changes); }
 
   issueCode(issuerId) {
     const now = this.now();

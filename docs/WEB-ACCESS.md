@@ -1,17 +1,20 @@
 # Open remote DSH Web with Google
 
-1. Update the Hub and both Cross-device plugins. Sign into the same Hub with the same Google account on each Mac. Google identifies devices eligible for pairing.
-2. To use FRP, set **本机 FRP 公网地址** on each Mac that will host views, for example `frp.example.com:6002`. Choose a distinct allowed TCP port for each Bridge and each mobile plugin. Save before exchanging cards. An empty address selects the encrypted Hub route.
-3. On each Mac, click **显示本机配对卡**. Exchange the two public cards over a trusted channel such as AirDrop. Paste the other Mac’s card into **对方配对卡** and click **导入配对卡** beside its Google-discovered device. This pins each device’s certificate locally. A card includes its Hub, device ID, certificate fingerprint and optional FRP address. On updated peers the target signs its current address for each new lease. Changing or clearing the address takes effect on the next open. Older peers use the address exchanged on their cards.
-4. Click **打开 Web** beside the paired Mac. The device row shows the active FRP or Hub route. The plugin hosts automatically after Google sign-in and restores access for paired Macs whenever DSH starts. **解除配对** removes a stored fingerprint and closes active views.
+1. Install the plugin built for your Hub on both Macs. Open **跨设备 → 使用 Google 登录** and choose the same Google account.
+2. Click **打开 Web** next to an online Mac. Each plugin keeps its private key on that Mac. The trusted Hub introduces same-account device fingerprints; both ends pin the first fingerprint and require mutual TLS before opening native DSH.
+3. Online Macs receive a macOS notification when another device enrolls. The device list also marks new enrollments for 24 hours. Choose **撤销设备** to invalidate that device’s Web credential across the account and close its active connections. Rejoining requires a fresh Google login.
 
-### FRP setup
+### Automatic FRP
+
+With the [Google STCP service](DEPLOY.md#google-stcp) enabled on the deployment, both plugins start outbound frpc clients. The target registers a private STCP service and the viewer opens a loopback visitor. Both obtain scoped credentials through the authenticated Hub. Each Mac needs only the deployment plugin and a Google login. On a clean Mac the plugin downloads the pinned macOS frpc release and verifies its SHA-256. The encrypted Hub carrier remains available during download or an FRP outage.
+
+### Legacy TCP configuration
 
 With the [Bridge FRP client profile](DEPLOY.md#mobile-plugin-frp) installed under `~/.config/dsh-bridge-frp/`, enter its server hostname and a free **proxy** port in the panel. Keep the mobile plugin’s own proxy port reserved. The server must allow the Bridge port in frps and the firewall. Its control port (typically 7000) is separate. The plugin starts a dedicated outbound frpc when the signed-in host registers, using the existing token file and trusted server certificate. It looks for a cached mobile-plugin frpc or a binary on PATH. Set `DSH_BRIDGE_FRPC_BIN` to select an absolute executable path.
 
 For an independently managed frpc, set `DSH_BRIDGE_FRPC_MODE=external` and map your public TCP port to `127.0.0.1:51988` on the target. `DSH_BRIDGE_FRP_LOCAL_PORT` overrides this loopback port when multiple DSH profiles share a Mac. Forward only to the Bridge listener. The listener checks the active Google lease and paired device certificate before admitting any HTTP/2 streams. The raw DSH Web port and native credentials stay local.
 
-The Hub must be online for authorization on both paths. FRP gets a 350 ms head start. A failure starts Hub preparation immediately. A slow attempt can continue while the Hub also establishes mutual TLS. Only one path sends the lease admission preface. After two FRP failures or slow races, the Hub gets a 1.2 s head start for 30 s. Changing network interfaces or the endpoint resets that history. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
+The Hub must be online for authorization on both paths. Automatic STCP gets a 1.2 s head start for visitor startup. Legacy TCP gets 350 ms. A failure starts Hub preparation immediately. A slow attempt can continue while the Hub also establishes mutual TLS. Only one path sends the lease admission preface. After two FRP failures or slow races, the Hub gets a 1.2 s head start for 30 s. Changing network interfaces or the endpoint resets that history. A broken carrier closes its active streams. New browser requests can reconnect using the same unexpired lease. The plugin never replays an in-flight request.
 
 ## Connection diagnostics
 
@@ -142,12 +145,8 @@ with Google without resetting their identity or legacy sync settings.
 - Mutually paired Macs on the same Google account have **DSH owner access**
   while the target plugin is running. This includes actions DSH itself allows, such as
   running Agent turns and using enabled terminals. It is not OS screen sharing.
-- Removing a pairing on the target immediately closes its active relay sockets
-  and prevents the removed device from reconnecting. It cannot
-  undo actions already taken or revoke other independent DSH access paths.
-  If another device is lost, remove its pairing on each target. Existing
-  Web credentials are persistent, and legacy unpairing is not device revocation.
-- The two plugins pin each other’s certificate independently of the Hub. The Hub can observe device identities and lease metadata. A forwarding service can see traffic timing and size. Device private keys reside in 0600 files in `~/.dsh/cross-device/`. Replacing a device key requires a fresh exchange on the two Macs. To rotate an expiring certificate, stop DSH, move the relevant `web-cert-*.json` to a protected backup, restart DSH, and remove and reimport that device’s card on its peers. Certificates are valid for one year.
+- Revoking a device from another Mac deletes its registered identity and key, denies its existing token, and terminates its inbound and outbound Web leases. The account owner can explicitly sign in again. Other DSH credentials and work already performed have their own lifecycle.
+- The first automatic key exchange trusts Google and the deployment Hub. A compromised account can enroll a new device, and a compromised Hub can introduce a new identity. Locally saved pins, including previously imported cards, cannot be silently replaced. After loss or expiry of a device key, revoke the old identity from a second Mac and sign in again to create a fresh identity and key. Keep local device keys under `~/.dsh/cross-device/` private.
 - The viewing browser uses a fresh local hostname per session to keep cookies
   separate from its own DSH and other local services. Native DSH logins stay
   separate. The target runs

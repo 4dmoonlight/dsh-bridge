@@ -196,9 +196,10 @@ function binaryPortalViewer({ signal, resolve, reject, onMessage, onClose }) {
 export class WebRelay {
   #portalViewers = new Set();
 
-  constructor({ db, bodyLimit, logger, stateHistory, leaseTtlMs = DEFAULT_LEASE_TTL, authTimeoutMs = 5000, joinTimeoutMs = 10_000,
+  constructor({ db, bodyLimit, logger, stateHistory, stcp, leaseTtlMs = DEFAULT_LEASE_TTL, authTimeoutMs = 5000, joinTimeoutMs = 10_000,
     ackTimeoutMs = 30_000, pingIntervalMs = PING_INTERVAL_MS, pongTimeoutMs = PONG_TIMEOUT_MS }) {
     this.db = db;
+    this.stcp = stcp;
     this.logger = logger;
     this.stateHistory = stateHistory;
     this.bodyLimit = Math.min(2048, bodyLimit);
@@ -237,13 +238,15 @@ export class WebRelay {
     const list = req.method === 'GET' && url.pathname === RELAY_PATH + '/devices';
     const open = req.method === 'POST' && url.pathname === RELAY_PATH + '/open';
     const close = req.method === 'POST' && url.pathname === RELAY_PATH + '/close';
-    if (!list && !open && !close) throw new HttpError(404, 'not_found');
+    const enroll = req.method === 'POST' && url.pathname === RELAY_PATH + '/enroll';
+    const revoke = req.method === 'POST' && url.pathname === RELAY_PATH + '/revoke';
+    if (!list && !open && !close && !enroll && !revoke) throw new HttpError(404, 'not_found');
     if (url.searchParams.has('token') || url.searchParams.has('access_token')) throw new HttpError(401, 'unauthorized');
     if (this.closed) throw new HttpError(503, 'server_closed');
     const token = bearerOf(req);
     let identity = this.#authorize(token);
     if (list) {
-      const devices = this.db.listGoogleDevices(identity.subject_hash, identity.device_id).map((row) => ({
+      const devices = this.db.listGoogleDevices(identity.subject_hash, identity.device_id, true).map((row) => ({
         ...row, web_enabled: Boolean(this.#activeHost(row.device_id, identity.subject_hash)),
       }));
       return sendJson(res, 200, {
@@ -255,6 +258,28 @@ export class WebRelay {
     const body = await readJson(req, this.bodyLimit);
     if (this.closed) throw new HttpError(503, 'server_closed');
     identity = this.#authorize(token);
+    if (enroll) {
+      if (!hasKeys(body, 'fingerprint') || typeof body.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(body.fingerprint)) throw new HttpError(400, 'invalid_fingerprint');
+      if (this.db.enrollKey(identity.device_id, body.fingerprint)) {
+        this.stateHistory?.touch(identity.subject_hash, identity.device_id);
+        for (const host of this.hosts.values()) {
+          if (host.conn.accountEvents && host.identity.subject_hash === identity.subject_hash && host.identity.device_id !== identity.device_id) {
+            host.conn.send({ type: 'device_enrolled' });
+          }
+        }
+      }
+      return sendJson(res, 200, { enrolled: true, stcp: this.stcp?.host(identity.device_id) });
+    }
+    if (revoke) {
+      if (!hasKeys(body, 'device_id') || typeof body.device_id !== 'string' || body.device_id === identity.device_id) throw new HttpError(400, 'invalid_device_id');
+      if (!this.db.revokeDevice(identity.subject_hash, body.device_id)) throw new HttpError(404, 'device_not_found');
+      this.hosts.get(body.device_id)?.conn.close(1008, 'device_revoked');
+      for (const lease of this.leases.values()) {
+        if (lease.viewer.device_id === body.device_id || lease.host.identity.device_id === body.device_id) this.#closeLease(lease, 'device_revoked');
+      }
+      this.stateHistory?.touch(identity.subject_hash, body.device_id);
+      return sendJson(res, 200, { ok: true });
+    }
     if (close) {
       if (!hasKeys(body, 'lease_id') || !validId(body.lease_id)) throw new HttpError(400, 'invalid_body');
       const lease = this.leases.get(body.lease_id);
@@ -369,12 +394,19 @@ export class WebRelay {
         resolve(value);
       };
     });
+    const viewerKeyInfo = paired && this.db.deviceKey(viewer.device_id);
+    const targetKey = paired && this.db.deviceKey(deviceId);
     if (paired && !host.conn.send({ type: 'paired_lease', ...(proof && { route_challenge: true }), lease_id: lease.id, viewer_id: viewer.device_id,
+      ...(viewerKeyInfo && targetKey && { viewer_fingerprint: viewerKeyInfo.fingerprint }),
       authority, grant_hash: grantHash, expires_at: lease.expiresAt })) {
       this.#closeLease(lease, 'host_closed');
       throw new HttpError(503, 'host_closed');
     }
     const reply = { ...(paired && { paired: true }), lease_id: lease.id, fingerprint: host.fingerprint, expires_at: lease.expiresAt, ...(host.conn.mux && { mux: true }) };
+    if (viewerKeyInfo && targetKey) {
+      reply.account_fingerprint = targetKey.fingerprint;
+      if (host.conn.stcp && this.stcp) reply.stcp = this.stcp.visitor(viewer.device_id, deviceId);
+    }
     if (!proof) return reply;
     return proof.then(value => {
       if (lease.closed) throw new HttpError(409, 'host_closed');
@@ -442,9 +474,12 @@ export class WebRelay {
     const portalAccess = mode === 'host' && message.portal_access === true;
     const mux = message?.mux === true;
     const paired = mode === 'host' && mux && message.paired === true;
+    conn.accountEvents = paired && message.account_events === true;
+    conn.stcp = paired && message.stcp === true;
     const routeProofs = paired && message.route_proofs === true;
     if (typeof mode !== 'string' || !Object.hasOwn(fields, mode) || !hasKeys(message, 'type', 'token', fields[mode],
-      ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []), ...(paired ? ['paired'] : []), ...(routeProofs ? ['route_proofs'] : []))) {
+      ...(portalAccess ? ['portal_access'] : []), ...(mux ? ['mux'] : []), ...(paired ? ['paired'] : []), ...(routeProofs ? ['route_proofs'] : []), ...(conn.stcp ? ['stcp'] : []),
+      ...(conn.accountEvents ? ['account_events'] : []))) {
       return conn.close(1008, 'invalid_auth');
     }
     conn.mux = mux;
@@ -469,6 +504,8 @@ export class WebRelay {
     if (typeof fingerprint !== 'string' || fingerprint.length !== 64 || !/^[0-9a-f]+$/.test(fingerprint)) {
       return conn.close(1008, 'invalid_fingerprint');
     }
+    const saved = this.db.deviceKey(identity.device_id);
+    if (saved && saved.fingerprint !== fingerprint) return conn.close(1008, 'peer_key_changed');
     // The object itself is the control generation; replacements revoke rather than migrate leases.
     this.hosts.get(identity.device_id)?.conn.close(1001, 'host_replaced');
     const host = {

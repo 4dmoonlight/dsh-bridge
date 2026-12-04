@@ -31,7 +31,12 @@ const token = await resolveToken(dataDir, process.env.BRIDGE_TOKEN ?? args.token
 // startup instead of on the first cross-device request. The app attaches the
 // /api/v1/ws 'upgrade' handler when it creates the HTTP server.
 const db = openDatabase({ dataDir });
-const app = await createHubApp({ dataDir, instanceToken: token, db, google, portal });
+const stcp = process.env.BRIDGE_STCP_HOST ? {
+  host: process.env.BRIDGE_STCP_HOST, port: Number(process.env.BRIDGE_STCP_PORT || 6010),
+  ca: await readFile(process.env.BRIDGE_STCP_CA_FILE || '', 'utf8').catch(() => ''),
+  hookPort: Number(process.env.BRIDGE_STCP_HOOK_PORT || 18791),
+} : undefined;
+const app = await createHubApp({ dataDir, instanceToken: token, db, google, portal, stcp });
 let httpListening;
 try {
   httpListening = await app.listen(port, host);

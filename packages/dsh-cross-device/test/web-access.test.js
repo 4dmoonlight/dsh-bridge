@@ -71,6 +71,7 @@ function fixture(t, loginProvider = 'google', pairWrites = false) {
   globalThis.fetch = async (url, init) => {
     hubRequests.push({ url, method: init.method })
     assert.equal(init.headers.authorization, 'Bearer ' + token)
+    if (url === hub + '/api/v1/web/relay/enroll') return { ok: true, text: async () => '{"enrolled":true}' }
     if (url === hub + '/api/v1/web/presence') return { ok: true, text: async () => '{}' }
     assert.equal(new URL(url).pathname, '/api/v1/web/relay/devices')
     const data = await devices()
@@ -204,7 +205,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   const normal = await bridge.sent('host')
   const { fingerprint, ...initial } = normal.frame
   assert.match(fingerprint, /^[a-f0-9]{64}$/)
-  assert.deepEqual(initial, { type: 'host', token, mux: true, paired: true, route_proofs: true })
+  assert.deepEqual(initial, { type: 'host', token, mux: true, paired: true, route_proofs: true, account_events: true })
   await assertStatus(bridge, true, false)
 
   normal.socket.receive({ ...incoming('A'.repeat(32)), portal: true })
@@ -215,7 +216,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.deepEqual(await bridge.call('portal-control', enable), ok)
   assert.equal(normal.socket.readyState, 3)
   const portal = await bridge.sent('host', 1)
-  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true, mux: true, paired: true, route_proofs: true })
+  assert.deepEqual(portal.frame, { type: 'host', token, fingerprint: portal.frame.fingerprint, portal_access: true, mux: true, paired: true, route_proofs: true, account_events: true })
   const active = await enter(bridge, portal, 1, viewer)
   portal.socket.receive(incoming('P'.repeat(32)))
   const pending = await bridge.sent('join', 2)
@@ -235,7 +236,7 @@ test('portal control rotates the wire registration and kills live and pending lo
   assert.equal(active.join.socket.readyState, 3)
   assert.equal(pending.socket.readyState, 3)
   const reset = await bridge.sent('host', 2)
-  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint, mux: true, paired: true, route_proofs: true })
+  assert.deepEqual(reset.frame, { type: 'host', token, fingerprint: reset.frame.fingerprint, mux: true, paired: true, route_proofs: true, account_events: true })
   finishStatus({ control_ready: true, devices: [] })
   const lateStatus = (await delayed).body
   assert.equal(lateStatus.portal_access_enabled, false, 'slow status reflects current local consent')

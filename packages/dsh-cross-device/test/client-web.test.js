@@ -95,13 +95,13 @@ function mount(t, route, options = {}) {
     assert.equal(timers.size, 0)
     assert.equal(listeners.size, 0)
     for (const { url, path, init, body } of requests) {
-      assert.match(url, /^\/api\/cross-device\/web\/(?:status|portal-control|open|google\/start|pair\/(?:peer|card|frp))$/)
+      assert.match(url, /^\/api\/cross-device\/web\/(?:status|portal-control|open|revoke|google\/start|pair\/(?:peer|card|frp))$/)
       assert.equal(init.headers['x-cross-device'], '1')
       assert.equal(init.mode, 'same-origin')
       assert.equal(init.credentials, 'same-origin')
       assert.equal(init.redirect, 'error')
       assert.equal(init.cache, 'no-store')
-      assert.equal(init.referrerPolicy, ([googleStart, portalControl].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
+      assert.equal(init.referrerPolicy, ([googleStart, portalControl, '/web/revoke'].includes(path) || path.startsWith('/web/pair/')) ? 'origin' : undefined)
       assert.equal(init.headers.authorization, undefined)
       if (init.method === 'POST') {
         assert.equal(init.headers['content-type'], 'application/json')
@@ -276,7 +276,7 @@ test('Google login reserves an isolated tab on click and confirms via local stat
   panel.render()
   let tree = await panel.settle()
   const [primary] = nodes(tree, 'section')
-  assert.match(text(primary), /同一中继和同一个 Google 账号.*发现其他设备/)
+  assert.match(text(primary), /同一个 Google 账号.*互相连接/)
   assert.equal(input(primary, hubLabel), undefined)
   assert.equal(google(primary).props.disabled, false)
   assert.deepEqual(panel.requests.map((req) => req.path), ['/web/status'])
@@ -573,11 +573,12 @@ test('shows no pairing codes or legacy enrollment controls', async (t) => {
   panel.render()
   const tree = await panel.settle()
   assert.doesNotMatch(text(tree), /配对码|邀请码|会话同步配对/)
-  assert.equal(nodes(tree, 'details').length, 0)
+  assert.equal(nodes(tree, 'details').length, 1)
+  assert.ok(!nodes(tree, 'details')[0].props.open)
   assert.ok(panel.requests.every((req) => req.path === '/web/status'))
 })
 
-test('Google peer stays disabled until its card is imported and the active route is visible', async t => {
+test('legacy peer stays disabled until its card is imported and the active route is visible', async t => {
   let paired = false
   const panel = mount(t, ({ path, body }) => {
     if (path === '/web/pair/card') return { card: 'public-device-card' }
@@ -600,4 +601,24 @@ test('Google peer stays disabled until its card is imported and the active route
   tree = await panel.settle()
   assert.equal(open(tree).props.disabled, false)
   assert.match(text(tree), /当前线路：FRP/)
+})
+
+test('enrolled same-account Mac offers one-click Web access and account-wide revocation', async t => {
+  let revoked = false
+  const panel = mount(t, ({ path, body }) => {
+    if (path === '/web/revoke') {
+      assert.deepEqual(body, { device_id: peer.device_id })
+      revoked = true
+      return { ok: true }
+    }
+    return status({ devices: revoked ? [] : [{ ...peer, paired: true, account_device: true, enrolled_at: Date.now() }] })
+  }, { confirm: () => true })
+  panel.render()
+  const tree = await panel.settle()
+  const [row] = nodes(tree, 'li')
+  assert.equal(open(tree).props.disabled, false)
+  assert.match(text(row), /新加入的设备/)
+  assert.equal(button(row, '导入配对卡'), undefined)
+  button(row, '撤销设备').props.onClick()
+  assert.equal(nodes(await panel.settle(), 'li').length, 0)
 })

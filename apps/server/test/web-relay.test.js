@@ -438,3 +438,38 @@ test('Google discovery catches up only same-account peers and recalculates offli
   assert.deepEqual(idle.devices, []);
   assert.equal(idle.members.find(d => d.device_id === hub.target.device_id).status, 'offline');
 });
+
+test('Google enrollment pins once and revocation is scoped to a verified account', async t => {
+  const h = await fixture(t);
+  const post = (peer, path, body) => call(h.url, PATH + path, { method: 'POST', token: peer.token, body });
+  const pin = { fingerprint: FINGERPRINT };
+  const id = { device_id: h.target.device_id };
+  assert.equal((await post(h.web.createDevice('unbound'), '/enroll', pin)).status, 403);
+  assert.equal((await post(h.target, '/enroll', pin)).status, 200);
+  assert.equal((await post(h.target, '/enroll', pin)).status, 200);
+  assert.equal((await post(h.target, '/enroll', { fingerprint: NEXT_FINGERPRINT })).status, 409);
+  assert.equal((await list(h, h.owner)).json.devices.find(d => d.device_id === h.target.device_id).fingerprint, FINGERPRINT);
+  assert.equal((await list(h, h.outsider)).json.devices.length, 0);
+  assert.equal((await post(h.outsider, '/revoke', id)).status, 404);
+  assert.equal((await post(h.target, '/revoke', id)).status, 400);
+  assert.equal((await post(h.owner, '/revoke', id)).status, 200);
+  assert.equal(h.web.deviceKey(h.target.device_id), undefined);
+  assert.equal((await post(h.target, '/enroll', pin)).status, 401);
+  assert.equal((await list(h, h.owner)).json.devices.some(d => d.device_id === id.device_id), false);
+});
+
+test('a registered account host receives new enrollment notices without disclosing device credentials', async t => {
+  const h = await fixture(t);
+  const observe = await ws(h);
+  send(observe, { type: 'host', token: h.owner.token, fingerprint: FINGERPRINT, mux: true, paired: true, account_events: true });
+  assert.deepEqual(await observe.nextJson(), { type: 'ready' });
+  const enroll = (device, fingerprint) => call(h.url, PATH + '/enroll', { method: 'POST', token: device.token, body: { fingerprint } });
+  assert.equal((await enroll(h.outsider, NEXT_FINGERPRINT)).status, 200);
+  assert.equal((await enroll(h.target, NEXT_FINGERPRINT)).status, 200);
+  assert.deepEqual(await observe.nextJson(), { type: 'device_enrolled' });
+  assert.equal((await enroll(h.target, NEXT_FINGERPRINT)).status, 200);
+  // Use a subsequent lease as a FIFO barrier after the repeated enrollment.
+  const opening = await requestOpen(h, h.sibling, h.owner, { paired: true });
+  assert.equal(opening.status, 200);
+  assert.equal((await observe.nextJson()).type, 'paired_lease');
+});

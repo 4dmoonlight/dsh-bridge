@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { relayError } from './relay-transport.js'
 
-async function executable() {
+export async function executable() {
   if (process.env.DSH_BRIDGE_FRPC_BIN) {
     if (!isAbsolute(process.env.DSH_BRIDGE_FRPC_BIN)) throw relayError('frp_client_unavailable')
     return process.env.DSH_BRIDGE_FRPC_BIN

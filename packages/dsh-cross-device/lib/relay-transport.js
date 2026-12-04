@@ -76,6 +76,7 @@ function openRelay(hub, frame, expected, { signal, onReady, onFrame, onClose }) 
     }, { once: true })
     ws.addEventListener('close', event => {
       if (event.reason === 'host_replaced') close(relayError('host_replaced', 409))
+      else if (event.reason === 'device_revoked') close(relayError('device_revoked', 401))
       else if (!established && event.reason === 'invalid_auth') close(relayError('invalid_auth'))
       else failed()
     }, { once: true })
@@ -100,13 +101,13 @@ function openRelay(hub, frame, expected, { signal, onReady, onFrame, onClose }) 
   })
 }
 
-export async function registerRelayHost(hub, token, fingerprint, { portalAccess, paired, ...callbacks }) {
+export async function registerRelayHost(hub, token, fingerprint, { portalAccess, paired, stcp, accountEvents, ...callbacks }) {
   const frame = { type: 'host', token, fingerprint }
   // An explicit false would break legacy Hubs' exact normal-mode frame shape.
   if (portalAccess === true) frame.portal_access = true
   if (paired) {
     const registration = { ...frame, mux: true, paired: true }
-    try { return await openRelay(hub, { ...registration, route_proofs: true }, 'ready', callbacks) }
+    try { return await openRelay(hub, { ...registration, route_proofs: true, ...(stcp && { stcp: true }), ...(accountEvents && { account_events: true }) }, 'ready', callbacks) }
     catch (error) {
       if (error.message !== 'invalid_auth') throw error
       return openRelay(hub, registration, 'ready', callbacks)

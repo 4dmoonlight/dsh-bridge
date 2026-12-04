@@ -70,10 +70,10 @@ window.__ModuleLoader__.load({
       google_binding_required: '请先使用 Google 登录。',
       not_paired: '无法访问此设备，请确认双方使用同一个 Google 账号登录。',
       invalid_pairing_card: '配对卡与当前设备或中继不匹配，请在对方 Mac 上重新获取。',
-      pair_handshake_failed: '对端未接受设备认证。请确认双方均已导入对方的配对卡。',
+      pair_handshake_failed: '对端未通过设备认证。请检查设备身份和插件版本。',
       relay_bad_certificate: '对端证书与本机配对记录不一致或已过期。请在对方 Mac 核实身份。',
       invalid_endpoint_proof: '对端地址签名无效，请核对设备身份。',
-      device_not_paired: '请先在两台 Mac 上交换并导入对方的配对卡。',
+      device_not_paired: '设备尚未登记或已解除配对。请确认双方的登录状态和插件版本。',
       paired_plugin_required: '请更新 Hub 和对方的跨设备插件，再进行配对。',
       peer_key_changed: '设备指纹已变更。请在对方 Mac 上核实，解除旧配对后再导入新卡。',
       invalid_frp_endpoint: '请填写 FRP 主机名和代理端口，例如 frp.example.com:6002。',
@@ -106,7 +106,7 @@ window.__ModuleLoader__.load({
         body: post ? JSON.stringify(payload) : undefined,
         credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store', signal,
         // These routes require the real browser Origin even under a no-referrer document policy.
-        ...(([GOOGLE_START_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/')) ? { referrerPolicy: 'origin' } : null),
+        ...(([GOOGLE_START_PATH, PORTAL_CONTROL_PATH].includes(route) || route.startsWith('/web/pair/') || route === '/web/revoke') ? { referrerPolicy: 'origin' } : null),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) {
@@ -180,7 +180,7 @@ window.__ModuleLoader__.load({
         frp_local_port: data.frp_local_port || 51988,
         devices: google ? data.devices.filter((dev) => dev && typeof dev.device_id === 'string' && dev.device_id &&
           (dev.status === 'online' || dev.status === 'offline') && typeof dev.web_enabled === 'boolean')
-          .map(({ device_id, device_name, status, web_enabled, paired, route, diagnostics }) => ({ device_id, device_name, status, web_enabled, paired: paired === true, route, diagnostics })) : [],
+          .map(({ device_id, device_name, status, web_enabled, paired, account_device, enrolled_at, route, diagnostics }) => ({ device_id, device_name, status, web_enabled, account_device, enrolled_at, paired: paired === true, route, diagnostics })) : [],
       }
     }
 
@@ -378,6 +378,14 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function revokeDevice(device) {
+        if (!window.confirm('从同账号设备中撤销「' + deviceName(device) + '」并断开它的所有连接？')) return
+        void run('web', async ({ controller }) => {
+          requireOk(await request('/web/revoke', controller.signal, { device_id: device.device_id }))
+          return () => ({ text: '已撤销设备并断开连接。' })
+        })
+      }
+
       function saveEndpoint() {
         void run('web', async ({ controller }) => {
           requireOk(await request('/web/pair/frp', controller.signal, { endpoint: endpoint.trim() }))
@@ -421,7 +429,7 @@ window.__ModuleLoader__.load({
         web.loading && !data ? message('正在加载跨设备状态…') : null,
         data ? h('section', { 'aria-label': 'Google 登录', style: S.section },
           h('h2', { style: S.heading }, 'Google 登录'),
-          h('p', { style: S.meta }, '在各台设备上使用同一中继和同一个 Google 账号登录，即可发现其他设备。'),
+          h('p', { style: S.meta }, '使用同一个 Google 账号登录的 Mac 可互相连接，并以 DSH 所有者身份操作。'),
           googleSignedIn ? message('已通过 Google 登录') : h('div', { style: S.form },
             data.joined ? h('p', { style: S.meta }, '请将现有 Web 身份关联到 Google 账号，以使用远程控制。') : null,
             hubFixed ? h('p', { style: S.meta }, '登录将使用已配置的中继。') :
@@ -439,17 +447,17 @@ window.__ModuleLoader__.load({
           button('重试', { disabled: busy || web.loading, onClick: () => void refresh() })) : null,
         googleSignedIn ? h('section', { 'aria-label': '本机远程控制', style: S.section },
           h('h2', { style: S.heading }, '本机远程控制'),
-          message(data.control_ready && !statusError ? '本机已就绪，已配对的 Mac 可直接连接。' : '正在连接中继…'),
+          message(data.control_ready && !statusError ? '本机已就绪，同账号设备和已配对的 Mac 可直接连接。' : '正在连接中继…'),
           data.control_error ? message(data.control_error, true) : null,
           h('label', { style: S.row }, '允许从服务器网页访问本机',
             h('input', { type: 'checkbox', role: 'switch', checked: portalEnabled, disabled: portalDisabled, onChange: (event) => setPortalControl(event.target.checked === true) })),
           h('p', { style: S.meta }, '浏览器门户默认关闭，重启 DSH 后需重新开启。更改此设置会断开当前连接。'),
         ) : null,
-        googleSignedIn ? h('section', { 'aria-label': '设备配对', style: S.section },
-          h('h2', { style: S.heading }, '设备配对'),
+        googleSignedIn ? h('details', { style: S.section },
+          h('summary', {}, '高级设置 · 旧版配对与手动 FRP'),
           field('本机 FRP 公网地址（可选）', { value: endpoint ?? data.frp_endpoint, placeholder: 'frp.example.com:6002',
             onChange: e => setEndpoint(e.target.value) }),
-          h('p', { style: S.meta }, '已配置 Bridge FRP 凭据时会启动独立 frpc；手动配置时将该端口转发到 127.0.0.1:' + data.frp_local_port + '。留空时使用加密中继。'),
+          h('p', { style: S.meta }, '旧版 TCP 代理可转发到 127.0.0.1:' + data.frp_local_port + '。同账号自动连接可以留空。'),
           button('保存 FRP 地址', { disabled: busy || endpoint === null, onClick: saveEndpoint }),
           button('显示本机配对卡', { disabled: busy, onClick: showCard }),
           card ? field('本机配对卡', { value: card, readOnly: true, onFocus: e => e.target.select() }) : null,
@@ -458,7 +466,7 @@ window.__ModuleLoader__.load({
         ) : null,
         googleSignedIn ? h('section', { 'aria-label': '同账号设备', 'aria-busy': web.loading, style: S.section },
           h('h2', { style: S.heading }, '同账号设备'),
-          h('p', { style: S.meta }, '配对后即可打开在线设备的原生 DSH Web。'),
+          h('p', { style: S.meta }, '同账号的新版本设备可直接连接。'),
           !statusError && devices.length === 0 ? message('尚未发现同账号的其他设备。') : null,
           devices.length ? h('ul', { role: 'list', style: S.list }, devices.map((device) => h('li', { key: device.device_id, style: S.device },
             h('div', { style: { ...S.row, minWidth: 0 } },
@@ -471,8 +479,10 @@ window.__ModuleLoader__.load({
             device.diagnostics ? message('最近连接 ' + (device.diagnostics.last_route === 'frp' ? 'FRP' : 'Hub') + ' · ' + device.diagnostics.elapsed_ms + ' ms' +
               (device.diagnostics.fallback_reason ? ' · ' + (routeReasons[device.diagnostics.fallback_reason] || '线路切换') : '') +
               (device.diagnostics.connection_id ? ' · 日志编号 ' + device.diagnostics.connection_id : '')) : null,
-            button('导入配对卡', { disabled: busy || !peerCard.trim(), onClick: () => pairPeer(device, false) }),
-            device.paired ? button('解除配对', { disabled: busy, onClick: () => pairPeer(device, true) }) : null,
+            device.account_device && Date.now() - device.enrolled_at < 86400000 ? message('新加入的设备 · ' + deviceName(device)) : null,
+            device.account_device ? button('撤销设备', { disabled: busy, onClick: () => revokeDevice(device) }) : null,
+            !device.account_device && button('导入配对卡', { disabled: busy || !peerCard.trim(), onClick: () => pairPeer(device, false) }),
+            !device.account_device && device.paired ? button('解除配对', { disabled: busy, onClick: () => pairPeer(device, true) }) : null,
             button('打开 Web', { disabled: webDisabled || !ready(device), 'aria-label': '在新标签页打开 ' + deviceName(device) + ' 的 DSH Web', onClick: () => openDevice(device) }),
           ))) : null,
         ) : null,
